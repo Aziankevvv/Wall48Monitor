@@ -1,0 +1,70 @@
+TEKKIT-VIDEOWAND: HOST A + CLIENT B
+===================================
+A = Computer an der 48er-Monitorwand und beiden Tape Drives (bottom/right).
+B = Computer oben zum Bedienen.
+Links an A und B muss das Ender Modem sitzen. Die Videowand bleibt
+am Wired-Netz von A; B braucht keine Kabelverbindung zur Wand.
+
+INSTALLATION
+1. Windows: tape_bridge.py aus diesem ZIP im Starter-Ordner ersetzen.
+   Falls du bewusst die Firefox-Anmeldung nutzt, USE_FIREFOX_COOKIES
+   wieder auf True setzen. Die BAT unveraendert lassen und die Bridge
+   neu starten.
+2. Dieselbe tape_video.lua auf A (alte Datei ersetzen) und B kopieren.
+   Auf beiden Computern tape_video setup starten. Beide bekommen die
+   aktuelle Tunneladresse und den aktuellen Bridge-Schluessel.
+   Schluessel nicht an andere Spieler weitergeben.
+3. Auf beiden Computern id eingeben. Beispiel: A hat ID 42, B ID 17.
+   Ersetze die Beispielzahlen unten durch deine echten IDs.
+4. Auf A zwei entbehrliche Kassetten einlegen, tape_video drives pruefen und eingeben:
+       tape_video host 17
+   (Die Zahl ist die ID von B.) Mit JA bestaetigen und A laufen lassen.
+   Die vorhandene Monitorzuordnung bleibt gespeichert. Nur falls sie
+   noch nicht eingerichtet wurde: tape_video wallsetup vorher ausfuehren.
+5. Auf B einmal eingeben:
+       tape_video remoteconfig 42
+   (Die Zahl ist die ID von A.) Die Zuordnung wird auf B gespeichert.
+
+BEDIENUNG AUF B
+    tape_video remote play "YOUTUBE-VIDEO-LINK"
+    tape_video remote playlist "YOUTUBE-PLAYLIST-LINK"
+    tape_video remote next
+    tape_video remote stop
+
+Standard: 512x288, Ziel wall20, im Zwei-Laufwerke-Modus 65.536 Hz. Bei Bedarf wall10 oder wall
+hinter den Link schreiben. Normale lokale Befehle funktionieren weiterhin,
+wenn das Host-Programm beendet ist. Ein Startbefehl wird nur angenommen,
+wenn A nicht schon beschaeftigt ist. next geht waehrend eines laufenden
+Playlist-Clips. stop haelt A an; einen bereits laufenden Schreibvorgang
+laesst A fertig werden, bevor er stoppt. Windows kann eine schon gestartete
+Umwandlung noch zu Ende bringen. Auf A beendet Strg+T den Hostbetrieb.
+
+SICHERHEIT / KASSETTE
+- A laesst nur den beim Start angegebenen Client B zu. Im Funknetz wird
+  nur eine kurz gueltige Einmal-Kennung gesendet. Die Bridge gibt den
+  zugehoerigen Befehl ueber HTTPS erst nach Schluesselpruefung frei.
+- Es koennen keine freien Lua- oder Shell-Befehle gesendet werden.
+- Jede Wiedergabe schreibt den Ton auf die freigegebene Kassette.
+  Wenn eine Kassette gewechselt wird, den Host auf A neu starten und
+  erneut mit JA freigeben. Im Zwei-Laufwerke-Modus sind bis zu 128 Minuten
+  pro Clip moeglich, sofern die Bandgroessen zusammen ausreichen.
+- Host, Client und Bridge-Ablauf lokal mit simulierten Minecraft-
+  Geraeten getestet. Kein Live-Test auf dem Tekkit-SMP-Server.
+
+LIVE-ANZEIGE UND JA AUF B
+- Auf B nach dem Startbefehl:
+      tape_video remote live
+  Die Anzeige aktualisiert sich etwa alle 3 Sekunden. Sie zeigt Status,
+  Titel, verarbeitete Videosekunden auf Windows (keine Download-Prozent),
+  Kassetten-Fortschritt und die aktuelle Wiedergabezeit.
+- Wenn B fragt "Ton auf freigegebene Kassetten schreiben?", JA eintippen und Enter.
+  Eine Bestaetigung pro Einzelvideo bzw. pro Playlist-Start. Ohne JA
+  wartet A bis zu 3 Minuten und beschreibt die Kassette nicht.
+- Alternativ: tape_video remote status fuer eine Momentaufnahme, dann
+  tape_video remote ja wenn A auf die Bestaetigung wartet.
+- Strg+T auf B beendet nur die Anzeige, nicht das Video. Zum Video-Stopp
+  tape_video remote stop verwenden. Die einmalige Kassettenfreigabe
+  beim Host-Start bleibt direkt auf A.
+- Fuer das Update muessen tape_bridge.py auf Windows und tape_video.lua
+  auf A und B ersetzt werden. Die BAT, Host-ID auf B und Zuordnung der
+  48 Monitore auf A bleiben erhalten.
