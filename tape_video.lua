@@ -4,7 +4,7 @@ local cli = {...}
 local DEFAULT_DRIVE = "tape_drive_19"
 local BASE_SETTING = "tape_youtube.bridge"
 local KEY_SETTING = "tape_youtube.key"
-local VIDEO_RATE, BYTES_PER_SECOND, MAX_SECONDS = 96000, 12000, 60 * 60
+local VIDEO_RATE, MAX_SECONDS = 96000, 60 * 60
 
 local function fail(message)
     error(message, 0)
@@ -305,7 +305,7 @@ runClient = function(kind,url,mode,approval)
             print("Strg+T schliesst nur diese Anzeige.")
             if state.phase=="confirm" and isTicket(state.approval) and prompted~=state.approval then
                 prompted=state.approval
-                local answer=ask("Ton auf Kassette schreiben? JA tippen: "):upper()
+                local answer=ask("Ton auf freigegebene Kassetten schreiben? JA tippen: "):upper()
                 if answer=="JA" then
                     local ok,err=pcall(runClient,"ja",nil,nil,state.approval)
                     if not ok then
@@ -350,14 +350,69 @@ runClient = function(kind,url,mode,approval)
     end)
 end
 
+local DRIVE_SETTING = "tape_video.drive_mode"
+local function hasTapeDrive(name)
+    return peripheral.getType(name) == "tape_drive"
+end
+
+local function driveMode()
+    return settings.get(DRIVE_SETTING) or
+        (hasTapeDrive("bottom") and hasTapeDrive("right") and "65" or "single")
+end
+
+local function driveStatus(value)
+    if value then
+        if value~="48" and value~="65" and value~="single" and value~="auto" then
+            fail("tape_video drives [48|65|single|auto]")
+        end
+        if value=="auto" then settings.unset(DRIVE_SETTING)
+        else settings.set(DRIVE_SETTING,value) end
+        if not settings.save() then fail("Laufwerksmodus konnte nicht gespeichert werden.") end
+    end
+    local mode=driveMode()
+    print(mode=="single" and "Einzelmodus (bisheriger 96-kHz-Modus)" or
+        ("Zwei Laufwerke: "..(mode=="65" and "65.536" or "48.000").." Hz (bottom -> right)"))
+    local names=mode=="single" and {hasTapeDrive("bottom") and "bottom" or DEFAULT_DRIVE} or {"bottom","right"}
+    local bps=mode=="65" and 8192 or (mode=="48" and 6000 or 12000)
+    local combined=0
+    for _,name in ipairs(names) do
+        local t=hasTapeDrive(name) and peripheral.wrap(name)
+        local c=t and t.isReady() and t.getSize() or 0
+        combined=combined+c
+        print(name..": "..(c>0 and (tostring(c).." Bytes | "..timeLabel(math.floor(c/bps))) or "Laufwerk oder Kassette fehlt"))
+    end
+    print("Obergrenze pro Video: "..timeLabel(math.min(mode=="single" and MAX_SECONDS or 7680,math.floor(combined/bps))))
+end
+
+local function bindDrives()
+    local mode=driveMode()
+    local names=mode=="single" and {hasTapeDrive("bottom") and "bottom" or DEFAULT_DRIVE} or {"bottom","right"}
+    local decks={}
+    for i,name in ipairs(names) do
+        if not hasTapeDrive(name) then fail("Tape Drive nicht gefunden: "..name) end
+        local t=peripheral.wrap(name)
+        if not t or not t.isReady() then fail("Entbehrliche Kassette in "..name.." einlegen.") end
+        local cap=t.getSize()
+        if not integer(cap,2,2147483647) then fail("Ungueltige Bandgroesse: "..name) end
+        decks[i]={t=t,name=name,cap=cap,label=t.getLabel()}
+    end
+    return decks,mode=="65" and 65536 or (mode=="48" and 48000 or VIDEO_RATE)
+end
+
+local function sameDeck(d)
+    return hasTapeDrive(d.name) and d.t.isReady() and d.t.getSize()==d.cap and d.t.getLabel()==d.label
+end
+
 local function runHost(v, play)
     local client=remoteId(v)
     if not client then fail("Befehl auf A: tape_video host ID-VON-B") end
     local base,key=remoteConnection()
     loadWall()
-    local tape=peripheral.getType(DEFAULT_DRIVE)=="tape_drive" and peripheral.wrap(DEFAULT_DRIVE)
-    if not tape or not tape.isReady() then fail("Entbehrliche Kassette in "..DEFAULT_DRIVE.." einlegen.") end
-    local originalLabel, cap=tape.getLabel(),tape.getSize()
+    local decks,rate=bindDrives()
+    local function sameDecks()
+        for _,d in ipairs(decks) do if not sameDeck(d) then return false end end
+        return true
+    end
     local pending,busy
     local host=os.getComputerID()
     radio(function()
@@ -374,18 +429,19 @@ local function runHost(v, play)
         end
         remoteSession={phase="arming"}
         local approved
-        print("Fernsteuerung von B (ID "..client.."). Clips ueberschreiben diese Kassette.")
+        print("Fernsteuerung von B (ID "..client.."). Clips ueberschreiben die eingelegten Kassetten bei Bedarf.")
         parallel.waitForAny(function()
             approved=ask("Nur mit entbehrlicher Kassette. Freigeben? JA tippen: "):upper()=="JA"
         end,report)
         if not approved then remoteSession=nil; return end
-        if not tape.isReady() or tape.getSize()~=cap or tape.getLabel()~=originalLabel then
-            fail("Kassette hat sich geaendert. Host neu starten.")
-        end
+        if not sameDecks() then fail("Kassette hat sich geaendert. Host neu starten.") end
         local tag=" [F"..tostring(os.epoch and os.epoch("utc") or os.clock()).."]"
-        tape.stop()
-        tape.setLabel("Fernsteuerung"..tag)
-        remoteSession={label="Fernsteuerung"..tag,cap=cap,tag=tag,phase="idle"}
+        for _,d in ipairs(decks) do
+            d.t.stop()
+            d.label="Fernsteuerung "..d.name..tag
+            d.t.setLabel(d.label)
+        end
+        remoteSession={decks=decks,rate=rate,tag=tag,phase="idle"}
         print("Host A bereit. Strg+T beendet die Fernsteuerung.")
         local function queue()
             while true do
@@ -398,7 +454,7 @@ local function runHost(v, play)
                         local msg
                         if action.action=="play" or action.action=="playlist" then
                             if busy or pending then msg="A ist beschaeftigt. Erst remote stop verwenden."
-                            elseif not tape.isReady() or tape.getSize()~=cap or tape.getLabel()~=remoteSession.label then
+                            elseif not sameDecks() then
                                 msg="Kassette geaendert. Host auf A neu starten und freigeben."
                             elseif type(action.url)=="string" and WALL_FPS[action.size] then
                                 action.approval=ticket
@@ -465,6 +521,7 @@ local function main(args)
         print('tape_video remote play "VIDEO-LINK" | playlist "LINK" | next | stop')
         print('tape_video remote live | status | ja')
         print('tape_video "VIDEO-LINK" wall   (auch wall10 / wall20)')
+        print("tape_video drives [48|65|single|auto] | dualdemo wall")
         print("tape_video demo wall")
         print("tape_video demo [MONITORNAME] [hd|hd10|gross]")
         print("tape_video demo-playlist [MONITORNAME] [hd|hd10|gross]")
@@ -472,6 +529,7 @@ local function main(args)
         print('tape_video "https://youtu.be/VIDEO_ID" [MONITORNAME] [hd|hd10|gross]')
         return
     end
+    if args[1] == "drives" then driveStatus(args[2]); return end
     if args[1] == "remoteconfig" then configureRemote(args[2]); return end
     if args[1] == "wallsetup" then setupWall(); return end
     if args[1] == "walltest" then
@@ -520,10 +578,18 @@ local function main(args)
             fail("Dieser Monitor bietet die benoetigten Farb- und Zeichenfunktionen nicht.")
         end
     end
-    if peripheral.getType(DEFAULT_DRIVE) ~= "tape_drive" then fail("Tape Drive nicht gefunden: " .. DEFAULT_DRIVE) end
-    local tape = peripheral.wrap(DEFAULT_DRIVE)
-    if not tape or not tape.isReady() then fail("Leere Kassette in " .. DEFAULT_DRIVE .. " einlegen.") end
-    local capacity = tape.getSize()
+    local decks, rate
+    if remoteSession then decks,rate=remoteSession.decks,remoteSession.rate
+    else decks,rate=bindDrives() end
+    local dual=#decks==2
+    local dualDemo=args[1]=="dualdemo"
+    if dualDemo and not dual then fail("dualdemo benoetigt bottom und right; siehe tape_video drives.") end
+    local bps=rate/8
+    local totalCapacity=0
+    for _,d in ipairs(decks) do totalCapacity=totalCapacity+d.cap end
+    local maxSeconds=dual and math.min(7680,math.floor(totalCapacity/bps)) or MAX_SECONDS
+    if maxSeconds<1 then fail("Die Kassetten sind zu klein.") end
+    local deckNames=dual and "bottom -> right" or decks[1].name
     local targetCols,targetRows
     if wallFps then
         targetCols,targetRows=mon.getSize()
@@ -541,6 +607,7 @@ local function main(args)
     local function submit(mode, url)
         local payload = mode == "playlist" and {mode=mode, url=url} or
             {mode=mode, size=sizeMode, cols=targetCols, rows=targetRows, url=url}
+        if dual and mode~="playlist" then payload.rate,payload.max_seconds=rate,maxSeconds end
         local reply = request(base,key,"/jobs",payload)
         if type(reply.job) ~= "string" or #reply.job ~= 24 or not reply.job:match("^[0-9a-f]+$") then
             fail("Ungueltiger Auftrag.")
@@ -549,7 +616,7 @@ local function main(args)
     end
     local function awaitJob(job)
         local state, lastStage
-        for _ = 1, 5100 do
+        for _ = 1, (dual and 9200 or 5100) do
             if remoteSession and remoteSession.signal=="stop" then fail("Fernsteuerung: gestoppt.") end
             state = request(base,key,"/job/"..job)
             if state.state ~= "working" then return state end
@@ -574,15 +641,14 @@ local function main(args)
     elseif args[1] == "demo-playlist" then
         queue = {{mode="demo"},{mode="demo"}}
     else
-        local mode = args[1] == "demo" and "demo" or "video"
+        local mode = (args[1] == "demo" or dualDemo) and "demo" or "video"
         queue[1] = {mode=mode,url=mode=="video" and args[1] or nil}
     end
-    local confirmedLabel = remoteSession and remoteSession.label or tape.getLabel()
     local sessionTag = remoteSession and remoteSession.tag or
         (playlist and (" [P"..tostring(os.epoch and os.epoch("utc") or os.clock()).."]") or "")
     if playlist and not remoteSession then
-        print(#queue .. " Videos. Die ganze Playlist ueberschreibt dieselbe Kassette bei jedem Clip.")
-        if ask("Nur mit entbehrlicher Kassette. Zum Start JA tippen: "):upper() ~= "JA" then
+        print(#queue .. " Videos. Jeder Clip kann eingelegte Kassetten ueberschreiben.")
+        if ask("Nur mit entbehrlichen Kassetten. Zum Start JA tippen: "):upper() ~= "JA" then
             print("Abgebrochen. Nichts geschrieben."); return
         end
     end
@@ -603,20 +669,28 @@ local function main(args)
         if sizeMode == "gross" then limitCols,limitRows=64,24 end
         if hq then limitCols,limitRows,expectFps=targetCols,targetRows,(wallFps or (sizeMode == "hd" and 20 or 10)) end
         local prefix = 48
-        if state.state ~= "ready" or state.mode ~= "video" or state.rate ~= VIDEO_RATE or state.fps ~= expectFps
-            or state.cols ~= limitCols or state.rows ~= limitRows or not integer(state.frames, 1, MAX_SECONDS*expectFps)
-            or not integer(state.size, 1, MAX_SECONDS*BYTES_PER_SECOND) or not integer(state.video_part_frames, 1, 120)
+        if state.state ~= "ready" or state.mode ~= "video" or state.rate ~= rate or state.fps ~= expectFps
+            or state.cols ~= limitCols or state.rows ~= limitRows or not integer(state.frames, 1, maxSeconds*expectFps)
+            or not integer(state.size, 1, maxSeconds*bps) or not integer(state.video_part_frames, 1, 120)
             or not integer(state.audio_part_bytes, 8192, 400000)
             or state.palette_bytes ~= prefix then
-            fail("Die Bridge liefert keine passenden Videodaten. Die neue 96-kHz-tape_bridge.py starten.")
+            fail("Die Bridge liefert keine passenden Videodaten. Neue tape_bridge.py starten.")
         end
-        if state.size > capacity or capacity <= 1 then
-            fail(string.format("Band zu klein: Clip %.1f Min., Band ca. %.1f Min. Groesseres Band einlegen.",
-                state.size/(60*BYTES_PER_SECOND), capacity/(60*BYTES_PER_SECOND)))
+        if state.size > totalCapacity then
+            fail("Ton ist groesser als alle eingelegten Kassetten zusammen.")
         end
-
-        -- Computronics writes/reads byte arrays only up to the penultimate byte.
-        local writeSize = math.min(state.size, capacity - 1)
+        -- Computronics reserves the final byte on each tape for bulk transfers.
+        -- At full capacity this drops at most one final byte per drive.
+        local writeSize = math.min(state.size, totalCapacity-#decks)
+        local firstLimit=decks[1].cap-1
+        if dualDemo then firstLimit=math.min(firstLimit,math.floor(writeSize/2)) end
+        if dual and writeSize-firstLimit>decks[2].cap-1 then
+            fail("Zweite Kassette zu klein.")
+        end
+        local clips={{d=decks[1],size=math.min(firstLimit,writeSize),offset=0}}
+        if writeSize>firstLimit then
+            clips[2]={d=decks[2],size=writeSize-firstLimit,offset=firstLimit}
+        end
 
         local cols, rows, fps = state.cols, state.rows, state.fps
         local rowSize, frameSize = cols * 3, cols * rows * 3
@@ -645,7 +719,7 @@ local function main(args)
             for attempt=1,3 do
                 local ok,data=pcall(request,base,key,path .. "/audio/" .. p,nil,true)
                 if ok and #data == expected then
-                    return data:sub(1,math.min(expected,writeSize-(p-1)*state.audio_part_bytes))
+                    return data
                 end
                 if not ok and tostring(data):find("Terminated",1,true) then error(data,0) end
                 lastError = ok and "Laenge stimmt nicht" or tostring(data)
@@ -655,18 +729,20 @@ local function main(args)
         end
         print("Puffere den Videoanfang und pruefe den ersten Tonabschnitt ...")
         for p=1,preloaded do buffer[p] = fetchPart(p) end
-        local firstAudioPart = getAudio(1)
-        local sample = math.min(16,writeSize)
-        local firstAudio = firstAudioPart:sub(1,sample)
-        local lastAudio = ""
-        local audioParts = math.ceil(writeSize/state.audio_part_bytes)
+        local cachedPart, partData = 1,getAudio(1)
+        local function readAudio(offset,max)
+            local p=math.floor(offset/state.audio_part_bytes)+1
+            if p~=cachedPart then partData,cachedPart=getAudio(p),p end
+            local index=offset%state.audio_part_bytes+1
+            return partData:sub(index,index+max-1)
+        end
         local title = tostring(state.title or "Tekkit Video"):gsub("[%z\1-\31\127-\255]", ""):sub(1,75)
         if title == "" then title = "Tekkit Video" end
         local seconds=math.ceil(state.frames/fps)
         if remoteSession then remoteSession.title,remoteSession.duration=title,seconds end
-        print(string.format("Clip: %s (%d:%02d, 96 kHz)",title,math.floor(seconds/60),seconds%60))
-        print("Monitor: " .. monName .. " | Ton: " .. DEFAULT_DRIVE)
-        print("Nur leere Kassette verwenden. Band waehrend des Schreibens nicht wechseln.")
+        print(string.format("Clip: %s (%d:%02d, %d Hz)",title,math.floor(seconds/60),seconds%60,rate))
+        print("Monitor: " .. monName .. " | Ton: " .. (#clips==2 and deckNames or decks[1].name))
+        print("Nur entbehrliche Kassetten verwenden. Nicht waehrend des Schreibens wechseln.")
         if remoteSession then
             if remoteSession.signal=="stop" then return "stop" end
             if not remoteSession.approved then
@@ -684,9 +760,8 @@ local function main(args)
         if not remoteSession and not playlist and ask("Schreiben und abspielen? JA tippen: "):upper() ~= "JA" then
             print("Abgebrochen. Nichts geschrieben."); return "stop"
         end
-        if not tape.isReady() or tape.getSize() ~= capacity or tape.getLabel() ~= confirmedLabel
-            or (remoteSession and capacity~=remoteSession.cap) then
-            fail("Die Kassette hat sich geaendert. Neu starten.")
+        for _,d in ipairs(decks) do
+            if not sameDeck(d) then fail("Kassette geaendert: "..d.name..". Neu starten.") end
         end
 
         local oldScale, oldBg, oldFg, oldWall
@@ -696,18 +771,8 @@ local function main(args)
             oldScale,oldBg,oldFg=mon.getTextScale(),mon.getBackgroundColor(),mon.getTextColor()
             for i=0,15 do oldPalette[i] = {mon.getPaletteColor(2^i)} end
         end
-        local oldLabel = tape.getLabel()
-        local expectedLabel = oldLabel
-        local didWrite, playing, cleared, changedSpeed, finished = false, false, false, false, false
+        local playing,cleared,finished=false,false,false
         local nextJob
-        local previousSpeed=1
-        if tape.getSpeed then
-            local ok,s=pcall(tape.getSpeed)
-            if ok and type(s)=="number" and s>=0.25 and s<=2 then previousSpeed=s end
-        end
-        local function sameTape()
-            return tape.isReady() and tape.getSize() == capacity and tape.getLabel() == expectedLabel
-        end
         local success, issue = pcall(function()
             local w,h
             if wallFps then mon.init(); w,h=mon.getSize()
@@ -757,38 +822,42 @@ local function main(args)
                 end
             end
             if remoteSession then remoteSession.phase,remoteSession.audio="writing",0 end
-            print("Schreibe 96-kHz-Ton abschnittsweise auf die Kassette ...")
-            tape.stop()
-            tape.seek(-capacity)
-            expectedLabel = "[96k unvollstaendig]" .. sessionTag
-            tape.setLabel(expectedLabel)
-            for j=1,audioParts do
-                local data=j==1 and firstAudioPart or getAudio(j)
-                firstAudioPart=nil
-                lastAudio=(lastAudio .. data:sub(-sample)):sub(-sample)
-                for pos=1,#data,16384 do
-                    if not sameTape() then fail("Kassette entfernt oder gewechselt.") end
-                    didWrite=true
-                    tape.write(data:sub(pos,pos+16383))
+            local programmed,lastPercent=0,-10
+            for i,c in ipairs(clips) do
+                local d,t=c.d,c.d.t
+                print("Schreibe Ton auf "..d.name.." ("..i.."/"..#clips..") ...")
+                if not sameDeck(d) then fail("Kassette geaendert: "..d.name) end
+                t.stop()
+                t.seek(-d.cap)
+                t.setLabel("[Ton unvollstaendig] "..d.name..sessionTag)
+                d.label="[Ton unvollstaendig] "..d.name..sessionTag
+                c.written=true
+                local done,first,last,sample=0,"","",math.min(c.size,16)
+                while done<c.size do
+                    local data=readAudio(c.offset+done,math.min(16384,c.size-done))
+                    if #data==0 then fail("Leerer Tonabschnitt.") end
+                    if not sameDeck(d) then fail("Kassette entfernt: "..d.name) end
+                    t.write(data)
+                    if #first<sample then first=(first..data:sub(1,sample)):sub(1,sample) end
+                    last=(last..data:sub(-sample)):sub(-sample)
+                    done,programmed=done+#data,programmed+#data
+                    local pct=math.floor(100*programmed/writeSize)
+                    if remoteSession then remoteSession.audio=pct end
+                    if pct>=lastPercent+10 or pct==100 then print(pct.."% Ton geschrieben"); lastPercent=pct end
                     sleep(0)
                 end
-                if remoteSession then remoteSession.audio=math.floor(100*j/audioParts) end
-                if audioParts > 2 and (j == audioParts or j % 3 == 0) then
-                    print(math.floor(100*j/audioParts) .. "% Ton geschrieben")
-                end
+                if not sameDeck(d) then fail("Kassette entfernt: "..d.name) end
+                t.seek(-d.cap)
+                if t.read(sample)~=first then fail("Bandpruefung am Anfang fehlgeschlagen: "..d.name) end
+                t.seek(-d.cap)
+                t.seek(c.size-sample)
+                if t.read(sample)~=last then fail("Bandpruefung am Ende fehlgeschlagen: "..d.name) end
+                t.seek(-d.cap)
+                local label=("[Ton "..i.."/"..#clips.."] "..title):sub(1,75-#sessionTag)..sessionTag
+                t.setLabel(label)
+                d.label=label
             end
-            if not sameTape() then fail("Kassette entfernt oder gewechselt.") end
-            tape.seek(-capacity)
-            if tape.read(sample) ~= firstAudio then fail("Bandpruefung am Anfang fehlgeschlagen.") end
-            tape.seek(-capacity)
-            tape.seek(writeSize-sample)
-            if tape.read(sample) ~= lastAudio then fail("Bandpruefung am Ende fehlgeschlagen.") end
-            tape.seek(-capacity)
-            expectedLabel=("[96k] " .. title):sub(1,75-#sessionTag)..sessionTag
-            tape.setLabel(expectedLabel)
-            confirmedLabel = expectedLabel
             if remoteSession then
-                remoteSession.label=expectedLabel
                 if remoteSession.signal=="stop" then return end
                 remoteSession.phase="playing"
             end
@@ -799,16 +868,29 @@ local function main(args)
             draw(1)
             print("Spielt. Strg+T gedrueckt halten zum Stoppen.")
             local function playback()
-                tape.setSpeed(VIDEO_RATE/48000)
-                changedSpeed=true
-                playing = true
-                tape.play()
-                local start, last = os.clock(), 1
-                local duration = math.max(state.frames / fps,state.size / BYTES_PER_SECOND)
-                while os.clock() - start < duration do
-                    if not sameTape() then return end
+                local active=1
+                local function startDeck(c)
+                    local d,t=c.d,c.d.t
+                    if not sameDeck(d) then fail("Kassette entfernt: "..d.name) end
+                    c.previousSpeed=1
+                    if t.getSpeed then
+                        local ok,v=pcall(t.getSpeed)
+                        if ok and type(v)=="number" and v>=0.25 and v<=2 then c.previousSpeed=v end
+                    end
+                    if t.setSpeed(rate/(dual and 32768 or 48000))==false then
+                        fail("Laufwerk akzeptiert das Tempo nicht: "..d.name)
+                    end
+                    c.speedSet=true
+                    if t.play()==false then fail("Laufwerk startet nicht: "..d.name) end
+                end
+                playing=true
+                startDeck(clips[1])
+                local start,last=os.clock(),1
+                local duration=math.max(state.frames/fps,state.size/bps)
+                while os.clock()-start<duration do
+                    local elapsed=os.clock()-start
                     if remoteSession then
-                        remoteSession.position=math.min(remoteSession.duration,math.floor(os.clock()-start))
+                        remoteSession.position=math.min(remoteSession.duration,math.floor(elapsed))
                         if remoteSession.signal=="stop" then return end
                         if remoteSession.signal=="next" then
                             remoteSession.signal=nil
@@ -816,9 +898,17 @@ local function main(args)
                             return
                         end
                     end
-                    if tape.getState and tape.getState() ~= "PLAYING" then
-                        finished = os.clock()-start >= duration-0.1
-                        return
+                    local c=clips[active]
+                    if not sameDeck(c.d) then fail("Kassette entfernt: "..c.d.name) end
+                    local stopped=c.d.t.getState and c.d.t.getState()~="PLAYING"
+                    local edge=(c.offset+c.size)/bps
+                    if clips[active+1] and elapsed>=edge then
+                        c.d.t.stop()
+                        active=active+1
+                        startDeck(clips[active])
+                        print("Ton gewechselt auf "..clips[active].d.name..".")
+                    elseif stopped and elapsed<edge-0.4 then
+                        fail("Tonlaufwerk hat zu frueh gestoppt: "..c.d.name)
                     end
                     local frame = math.min(state.frames,math.floor((os.clock()-start)*fps+0.000001)+1)
                     if last ~= frame then draw(frame); last = frame end
@@ -856,10 +946,17 @@ local function main(args)
             elseif totalParts > preloaded then parallel.waitForAny(playback,prefetch)
             else playback() end
         end)
-        if playing or didWrite then
-            pcall(function() if sameTape() then tape.stop(); tape.seek(-capacity) end end)
+        local didWrite=false
+        for _,c in ipairs(clips) do
+            didWrite=didWrite or c.written
+            pcall(function()
+                if c.written and sameDeck(c.d) then
+                    c.d.t.stop()
+                    c.d.t.seek(-c.d.cap)
+                    if c.speedSet then c.d.t.setSpeed(c.previousSpeed) end
+                end
+            end)
         end
-        if changedSpeed then pcall(tape.setSpeed,previousSpeed) end
         if wallFps then mon.restore(oldWall,cleared) else
         pcall(function()
             for i=0,15 do mon.setPaletteColor(2^i,table.unpack(oldPalette[i])) end
@@ -876,7 +973,7 @@ local function main(args)
             fail(tostring(issue))
         end
         if not finished then print("Wiedergabe gestoppt."); return "stop" end
-        print("Clip beendet. Kassette zurueckgespult.")
+        print("Clip beendet. Verwendete Kassetten zurueckgespult.")
         return "done",nextJob
     end
 
