@@ -255,19 +255,86 @@ local function configureRemote(v)
     print("Host A gespeichert: "..n)
 end
 
-local function runClient(kind,url,mode)
+local function readLive(base,key,host)
+    return request(base,key,"/control/status/read",{host=host,client=os.getComputerID()})
+end
+
+local function timeLabel(n)
+    n=math.floor(tonumber(n) or 0)
+    return string.format("%d:%02d",math.floor(n/60),n%60)
+end
+
+local function showLive(s)
+    if not s.online then print("Host A ist offline oder hat noch keinen Status gemeldet."); return end
+    local phases={arming="Kassette freigeben (JA auf A)",idle="Wartet",prepare="Bereitet Video vor",
+        confirm="Wartet auf JA von B",writing="Schreibt Kassette",playing="Spielt ab"}
+    print("A: "..(phases[s.phase] or "?"))
+    if s.clip and s.total and s.total>1 then print("Playlist: "..s.clip.." / "..s.total) end
+    if s.title then print(s.title) end
+    if s.windows then
+        if type(s.windows.seconds)=="number" then
+            print("Bild verarbeitet: "..s.windows.seconds.." Videosekunden")
+        elseif s.windows.state=="working" and s.windows.message then print(s.windows.message) end
+    end
+    if s.phase=="writing" then print("Ton auf Kassette: "..(s.audio or 0).."%") end
+    if s.phase=="playing" then print(timeLabel(s.position).." / "..timeLabel(s.duration)) end
+    if s.next_windows then
+        if s.next_windows.state=="ready" then print("Naechster Clip ist vorbereitet.")
+        elseif s.next_windows.state=="working" and s.next_windows.seconds then
+            print("Naechster Clip: "..s.next_windows.seconds.." Videosekunden verarbeitet")
+        elseif s.next_windows.state=="working" then print("Naechster Clip wird vorbereitet.") end
+    end
+    if s.note then print(s.note) end
+end
+
+local runClient
+runClient = function(kind,url,mode,approval)
     local host=remoteId(settings.get(REMOTE_HOST_SETTING))
     if not host then fail("Auf B zuerst: tape_video remoteconfig ID-VON-A") end
-    if kind~="play" and kind~="playlist" and kind~="next" and kind~="stop" then
-        fail('tape_video remote play "VIDEO-LINK" oder remote playlist / next / stop')
+    local base,key=remoteConnection()
+    if kind=="status" then
+        local state=readLive(base,key,host); showLive(state)
+        if state.phase=="confirm" then print("Auf B zum Bestaetigen: tape_video remote ja") end
+        return
+    elseif kind=="live" then
+        local prompted
+        while true do
+            local state=readLive(base,key,host)
+            term.clear(); term.setCursorPos(1,1)
+            showLive(state)
+            print("Strg+T schliesst nur diese Anzeige.")
+            if state.phase=="confirm" and isTicket(state.approval) and prompted~=state.approval then
+                prompted=state.approval
+                local answer=ask("Ton auf Kassette schreiben? JA tippen: "):upper()
+                if answer=="JA" then
+                    local ok,err=pcall(runClient,"ja",nil,nil,state.approval)
+                    if not ok then
+                        if tostring(err):find("Terminated",1,true) then error(err,0) end
+                        printError(tostring(err)); prompted=nil
+                    end
+                else
+                    print("Nicht bestaetigt. A wartet noch; remote stop bricht ab.")
+                end
+            elseif state.phase~="confirm" then prompted=nil end
+            sleep(3)
+        end
+    elseif kind=="ja" then
+        if not approval then
+            local state=readLive(base,key,host)
+            if state.phase~="confirm" or not isTicket(state.approval) then fail("A wartet gerade nicht auf JA.") end
+            approval=state.approval
+        end
+        kind="confirm"
+    end
+    if kind~="play" and kind~="playlist" and kind~="next" and kind~="stop" and kind~="confirm" then
+        fail("tape_video remote play | playlist | next | stop | status | live | ja")
     end
     if (kind=="play" or kind=="playlist") and not url then fail("YouTube-Link fehlt.") end
     mode=mode or "wall20"
     if not WALL_FPS[mode] then fail("Wandmodus: wall, wall10 oder wall20.") end
-    local base,key=remoteConnection()
     radio(function()
         local result=request(base,key,"/control",{host=host,client=os.getComputerID(),
-            action=kind,url=url,size=mode})
+            action=kind,url=url,size=mode,approval=approval})
         if not isTicket(result.ticket) then fail("Ungueltige Antwort vom Windows-Starter.") end
         rednet.send(host,result.ticket,REMOTE_PROTOCOL)
         local untilTime=os.clock()+8
@@ -294,8 +361,24 @@ local function runHost(v, play)
     local pending,busy
     local host=os.getComputerID()
     radio(function()
+        local function report()
+            while true do
+                local r=remoteSession
+                local ok,err=pcall(request,base,key,"/control/status/write",{host=host,client=client,
+                    phase=r.phase,job=r.job,next_job=r.next_job,clip=r.clip,total=r.total,
+                    approval=r.phase=="confirm" and r.approval or nil,
+                    title=r.title,note=r.note,audio=r.audio,position=r.position,duration=r.duration})
+                if not ok and tostring(err):find("Terminated",1,true) then error(err,0) end
+                sleep(3)
+            end
+        end
+        remoteSession={phase="arming"}
+        local approved
         print("Fernsteuerung von B (ID "..client.."). Clips ueberschreiben diese Kassette.")
-        if ask("Nur mit entbehrlicher Kassette. Freigeben? JA tippen: "):upper()~="JA" then return end
+        parallel.waitForAny(function()
+            approved=ask("Nur mit entbehrlicher Kassette. Freigeben? JA tippen: "):upper()=="JA"
+        end,report)
+        if not approved then remoteSession=nil; return end
         if not tape.isReady() or tape.getSize()~=cap or tape.getLabel()~=originalLabel then
             fail("Kassette hat sich geaendert. Host neu starten.")
         end
@@ -318,10 +401,15 @@ local function runHost(v, play)
                             elseif not tape.isReady() or tape.getSize()~=cap or tape.getLabel()~=remoteSession.label then
                                 msg="Kassette geaendert. Host auf A neu starten und freigeben."
                             elseif type(action.url)=="string" and WALL_FPS[action.size] then
+                                action.approval=ticket
                                 pending=action
                                 os.queueEvent("tape_remote_request")
-                                msg="A hat den Startbefehl angenommen."
+                                msg="Start angenommen. remote live zeigt den Fortschritt und fragt nach JA."
                             end
+                        elseif action.action=="confirm" then
+                            if busy and remoteSession.phase=="confirm" and remoteSession.approval==action.approval and remoteSession.signal~="stop" then
+                                remoteSession.approved=true; msg="JA angenommen. A schreibt die Kassette."
+                            else msg="A wartet fuer diesen Clip nicht mehr auf JA." end
                         elseif action.action=="stop" then
                             if busy then
                                 remoteSession.signal="stop"
@@ -346,11 +434,16 @@ local function runHost(v, play)
                     pending=nil
                     busy=true
                     remoteSession.signal,remoteSession.phase=nil,"prepare"
+                    remoteSession.approved,remoteSession.approval,remoteSession.note=false,job.approval,nil
                     remoteSession.playlist=job.action=="playlist"
                     local av=remoteSession.playlist and {"playlist",job.url,job.size} or {job.url,job.size}
                     local ok,why=pcall(play,av)
                     busy=false
+                    remoteSession.note = not ok and tostring(why):sub(1,100) or
+                        (remoteSession.signal=="stop" and "Wiedergabe gestoppt." or remoteSession.note)
                     remoteSession.signal,remoteSession.phase=nil,"idle"
+                    remoteSession.job,remoteSession.next_job,remoteSession.approval=nil,nil,nil
+                    remoteSession.position,remoteSession.duration=nil,nil
                     if not ok then
                         if tostring(why):find("Terminated",1,true) then error(why,0) end
                         printError(tostring(why))
@@ -359,7 +452,7 @@ local function runHost(v, play)
                 end
             end
         end
-        local ok,why=pcall(parallel.waitForAny,worker,queue)
+        local ok,why=pcall(parallel.waitForAny,worker,queue,report)
         remoteSession=nil
         if not ok then error(why,0) end
     end)
@@ -370,6 +463,7 @@ local function main(args)
         print("tape_video setup | wallsetup | walltest")
         print("tape_video host ID-VON-B | remoteconfig ID-VON-A")
         print('tape_video remote play "VIDEO-LINK" | playlist "LINK" | next | stop')
+        print('tape_video remote live | status | ja')
         print('tape_video "VIDEO-LINK" wall   (auch wall10 / wall20)')
         print("tape_video demo wall")
         print("tape_video demo [MONITORNAME] [hd|hd10|gross]")
@@ -496,6 +590,7 @@ local function main(args)
 
     local function playClip(submission, nextEntry)
         local path = "/job/" .. submission.job
+        if remoteSession then remoteSession.job=submission.job end
         print(submission.cached and "Video aus dem Windows-Cache." or "Windows-Bridge bereitet Bild und Ton vor ...")
         local state = awaitJob(submission.job)
         if state.state == "error" then
@@ -568,10 +663,24 @@ local function main(args)
         local title = tostring(state.title or "Tekkit Video"):gsub("[%z\1-\31\127-\255]", ""):sub(1,75)
         if title == "" then title = "Tekkit Video" end
         local seconds=math.ceil(state.frames/fps)
+        if remoteSession then remoteSession.title,remoteSession.duration=title,seconds end
         print(string.format("Clip: %s (%d:%02d, 96 kHz)",title,math.floor(seconds/60),seconds%60))
         print("Monitor: " .. monName .. " | Ton: " .. DEFAULT_DRIVE)
         print("Nur leere Kassette verwenden. Band waehrend des Schreibens nicht wechseln.")
-        if remoteSession and remoteSession.signal=="stop" then return "stop" end
+        if remoteSession then
+            if remoteSession.signal=="stop" then return "stop" end
+            if not remoteSession.approved then
+                remoteSession.phase="confirm"
+                print("Warte auf JA vom Client B.")
+                local untilTime=os.clock()+180
+                while not remoteSession.approved and remoteSession.signal~="stop" and os.clock()<untilTime do sleep(0.25) end
+                if remoteSession.signal=="stop" then return "stop" end
+                if not remoteSession.approved then
+                    remoteSession.note="Keine Bestaetigung. Kassette wurde nicht beschrieben."
+                    return "stop"
+                end
+            end
+        end
         if not remoteSession and not playlist and ask("Schreiben und abspielen? JA tippen: "):upper() ~= "JA" then
             print("Abgebrochen. Nichts geschrieben."); return "stop"
         end
@@ -647,7 +756,7 @@ local function main(args)
                     end
                 end
             end
-            if remoteSession then remoteSession.phase="writing" end
+            if remoteSession then remoteSession.phase,remoteSession.audio="writing",0 end
             print("Schreibe 96-kHz-Ton abschnittsweise auf die Kassette ...")
             tape.stop()
             tape.seek(-capacity)
@@ -663,6 +772,7 @@ local function main(args)
                     tape.write(data:sub(pos,pos+16383))
                     sleep(0)
                 end
+                if remoteSession then remoteSession.audio=math.floor(100*j/audioParts) end
                 if audioParts > 2 and (j == audioParts or j % 3 == 0) then
                     print(math.floor(100*j/audioParts) .. "% Ton geschrieben")
                 end
@@ -698,6 +808,7 @@ local function main(args)
                 while os.clock() - start < duration do
                     if not sameTape() then return end
                     if remoteSession then
+                        remoteSession.position=math.min(remoteSession.duration,math.floor(os.clock()-start))
                         if remoteSession.signal=="stop" then return end
                         if remoteSession.signal=="next" then
                             remoteSession.signal=nil
@@ -733,6 +844,7 @@ local function main(args)
                 local ok, result = pcall(submit,nextEntry.mode,nextEntry.url)
                 if ok then
                     nextJob = result
+                    if remoteSession then remoteSession.next_job=result.job end
                     print("Naechsten Clip auf Windows gestartet.")
                 elseif tostring(result):find("Terminated",1,true) then
                     error(result,0)
@@ -774,6 +886,9 @@ local function main(args)
             if remoteSession.signal=="stop" then return end
             remoteSession.signal=nil
             remoteSession.phase="prepare"
+            remoteSession.clip,remoteSession.total=i,#queue
+            remoteSession.title,remoteSession.job,remoteSession.next_job=nil,nil,nil
+            remoteSession.duration,remoteSession.position,remoteSession.audio=nil,nil,nil
         end
         if playlist then print(string.format("Playlist: %d / %d",i,#queue)) end
         local result
