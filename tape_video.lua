@@ -544,6 +544,14 @@ local function remoteMenu(name)
 end
 
 local DRIVE_SETTING = "tape_video.drive_mode"
+local DUAL_AUDIO_RATE = {["48"]=48000, ["65"]=65536, ["96"]=96000}
+local function driveRate(mode)
+    return DUAL_AUDIO_RATE[mode] or VIDEO_RATE
+end
+local function tapeSpeed(rate)
+    -- Computronics 1.12: 1500 bytes per 250 ms at speed 1.
+    return rate / 48000
+end
 local function hasTapeDrive(name)
     return peripheral.getType(name) == "tape_drive"
 end
@@ -555,18 +563,18 @@ end
 
 local function driveStatus(value)
     if value then
-        if value~="48" and value~="65" and value~="single" and value~="auto" then
-            fail("tape_video drives [48|65|single|auto]")
+        if not DUAL_AUDIO_RATE[value] and value~="single" and value~="auto" then
+            fail("tape_video drives [48|65|96|single|auto]")
         end
         if value=="auto" then settings.unset(DRIVE_SETTING)
         else settings.set(DRIVE_SETTING,value) end
         if not settings.save() then fail("Laufwerksmodus konnte nicht gespeichert werden.") end
     end
     local mode=driveMode()
-    print(mode=="single" and "Einzelmodus (bisheriger 96-kHz-Modus)" or
-        ("Zwei Laufwerke: "..(mode=="65" and "65.536" or "48.000").." Hz (bottom -> right)"))
+    print(mode=="single" and "Einzelmodus (96 kHz)" or
+        ("Zwei Laufwerke: "..tostring(driveRate(mode)).." Hz (bottom -> right)"))
     local names=mode=="single" and {hasTapeDrive("bottom") and "bottom" or DEFAULT_DRIVE} or {"bottom","right"}
-    local bps=mode=="65" and 8192 or (mode=="48" and 6000 or 12000)
+    local bps=driveRate(mode)/8
     local combined=0
     for _,name in ipairs(names) do
         local t=hasTapeDrive(name) and peripheral.wrap(name)
@@ -589,7 +597,7 @@ local function bindDrives()
         if not integer(cap,2,2147483647) then fail("Ungueltige Bandgroesse: "..name) end
         decks[i]={t=t,name=name,cap=cap,label=t.getLabel()}
     end
-    return decks,mode=="65" and 65536 or (mode=="48" and 48000 or VIDEO_RATE)
+    return decks,driveRate(mode)
 end
 
 local function sameDeck(d)
@@ -715,7 +723,7 @@ local function main(args)
         print('tape_video remote live | status | ja')
         print('tape_video menu [MONITORNAME]   (auf B)')
         print('tape_video "VIDEO-LINK" wall   (auch wall10 / wall20)')
-        print("tape_video drives [48|65|single|auto] | dualdemo wall")
+        print("tape_video drives [48|65|96|single|auto] | dualdemo wall")
         print("tape_video demo wall")
         print("tape_video demo [MONITORNAME] [hd|hd10|gross]")
         print("tape_video demo-playlist [MONITORNAME] [hd|hd10|gross]")
@@ -1072,7 +1080,7 @@ local function main(args)
                         local ok,v=pcall(t.getSpeed)
                         if ok and type(v)=="number" and v>=0.25 and v<=2 then c.previousSpeed=v end
                     end
-                    if t.setSpeed(rate/(dual and 32768 or 48000))==false then
+                    if t.setSpeed(tapeSpeed(rate))==false then
                         fail("Laufwerk akzeptiert das Tempo nicht: "..d.name)
                     end
                     c.speedSet=true
