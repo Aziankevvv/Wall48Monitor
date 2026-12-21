@@ -101,7 +101,7 @@ local function positionPanel(m)
     m.setTextScale(WALL_SCALE)
     local w,h = m.getSize()
     if w < WALL_W or h < WALL_H then fail("Teilflaeche zu klein. Erwartet: 8 Bloecke breit, 6 hoch.") end
-    return math.floor((w-WALL_W)/2),math.floor((h-WALL_H)/2)
+    return math.floor((w-WALL_W)/2),math.floor((h-WALL_H)/2),w==WALL_W+1
 end
 
 local function labelPanel(m, n)
@@ -204,16 +204,43 @@ local function wallMonitor(tiles)
             local a,z=left-start+1,right-start+1
             local tt,ff,bb=t:sub(a,z),f:sub(a,z),b:sub(a,z)
             local at=left-col*WALL_W
+            local o=offsets[i]
+            -- Stock 8x6 panels have one extra physical text column.
+            -- Repeat the final character and its two colors locally:
+            -- the 512x288 bridge format and panel boundaries stay intact.
+            if o[3] and right==(col+1)*WALL_W then
+                tt,ff,bb=tt..tt:sub(-1),ff..ff:sub(-1),bb..bb:sub(-1)
+            end
             local key=i*WALL_H+y
             local prev=rendered[key]
             if not prev or prev[1]~=at or prev[2]~=tt or prev[3]~=ff or prev[4]~=bb then
-                local m,o=tiles[i],offsets[i]
+                local m=tiles[i]
                 m.setCursorPos(at+o[1],y+o[2]); m.blit(tt,ff,bb)
                 rendered[key]={at,tt,ff,bb}
             end
         end
     end
     return wall
+end
+
+local function wallFillTest()
+    local mon=wallMonitor(loadWall())
+    local old=mon.snapshot()
+    local ok,err=pcall(function()
+        mon.init()
+        mon.setBackgroundColor(colors.black)
+        mon.clear()
+        local w,h=mon.getSize()
+        local t=string.rep(" ",w)
+        local f=string.rep("0",w)
+        local bands={string.rep("3",w),string.rep("5",w),string.rep("9",w)}
+        for y=1,h do
+            mon.setCursorPos(1,y)
+            mon.blit(t,f,bands[math.floor((y-1)*3/h)+1])
+        end
+    end)
+    if not ok then mon.restore(old,true); error(err,0) end
+    print("Randtest: Farbflaechen bis zum Rahmen; keine Bridge und keine Kassette benutzt.")
 end
 
 local REMOTE_PROTOCOL = "videowand.control.v1"
@@ -265,6 +292,13 @@ local function timeLabel(n)
     return string.format("%d:%02d",math.floor(n/60),n%60)
 end
 
+local function conversionPercent(job)
+    if type(job.percent)=="number" and job.percent>=0 and job.percent<=100 then
+        return " ("..math.floor(job.percent).." %)"
+    end
+    return ""
+end
+
 local function showLive(s)
     if not s.online then print("Host A ist offline oder hat noch keinen Status gemeldet."); return end
     local phases={arming="Kassette freigeben (JA auf A)",idle="Wartet",prepare="Bereitet Video vor",
@@ -274,7 +308,7 @@ local function showLive(s)
     if s.title then print(s.title) end
     if s.windows then
         if type(s.windows.seconds)=="number" then
-            print("Bild verarbeitet: "..s.windows.seconds.." Videosekunden")
+            print("Bild verarbeitet: "..s.windows.seconds.." Videosekunden"..conversionPercent(s.windows))
         elseif s.windows.state=="working" and s.windows.message then print(s.windows.message) end
     end
     if s.phase=="writing" then print("Ton auf Kassette: "..(s.audio or 0).."%") end
@@ -282,7 +316,7 @@ local function showLive(s)
     if s.next_windows then
         if s.next_windows.state=="ready" then print("Naechster Clip ist vorbereitet.")
         elseif s.next_windows.state=="working" and s.next_windows.seconds then
-            print("Naechster Clip: "..s.next_windows.seconds.." Videosekunden verarbeitet")
+            print("Naechster Clip: "..s.next_windows.seconds.." Videosekunden"..conversionPercent(s.next_windows))
         elseif s.next_windows.state=="working" then print("Naechster Clip wird vorbereitet.") end
     end
     if s.note then print(s.note) end
@@ -431,7 +465,7 @@ local function remoteMenu(name)
         elseif status.phase=="confirm" then
             detail=canApprove() and "JA = Kassetten beschreiben" or "Antwort wird erwartet ..."
         elseif status.phase=="prepare" and type(status.windows)=="table" then
-            detail=status.windows.seconds and ("Bild umgewandelt: "..timeLabel(status.windows.seconds))
+            detail=status.windows.seconds and ("Bild: "..timeLabel(status.windows.seconds)..conversionPercent(status.windows))
                 or status.windows.message or "Windows arbeitet ..."
         end
         line(1,4,w," "..detail,colors.black,colors.lightGray)
@@ -717,7 +751,7 @@ end
 
 local function main(args)
     if not args[1] then
-        print("tape_video setup | wallsetup | walltest")
+        print("tape_video setup | wallsetup | walltest | wallfilltest")
         print("tape_video host ID-VON-B | remoteconfig ID-VON-A")
         print('tape_video remote play "VIDEO-LINK" | playlist "LINK" | next | stop')
         print('tape_video remote live | status | ja')
@@ -734,6 +768,7 @@ local function main(args)
     if args[1] == "drives" then driveStatus(args[2]); return end
     if args[1] == "remoteconfig" then configureRemote(args[2]); return end
     if args[1] == "wallsetup" then setupWall(); return end
+    if args[1] == "wallfilltest" then wallFillTest(); return end
     if args[1] == "walltest" then
         for i,m in ipairs(loadWall()) do
             local ok, why=labelPanel(m,i)
