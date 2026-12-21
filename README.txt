@@ -30,6 +30,8 @@ UPDATE
 
    48x max size monitor, einfach alle mit einem kabel modem verbinden und dann: tape_video wallsetup und alle bildschirme einmal anklicken, von oben links anfangen dann bis ganz nach rechts und dann solange bis man unten rechts ankommt
 
+   4. wenn man ein computer als Host nimmt dann: tape_video host (ID vom remote computer) der 2 computer als remote dienen mit tape_video remoteconfig (ID vom computer) dann: tape_video menu
+
 BEI LANGEN VIDEOS
 - Bridge und Tunnel offen lassen. Die Bilddaten werden beim Abspielen
   in Teilen nachgeladen. Die Audioabschnitte werden vorab nacheinander
