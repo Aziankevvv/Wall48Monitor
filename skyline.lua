@@ -74,6 +74,176 @@ local bonus={{15,25},{61,24},{104,25},{157,25},{228,24},{283,25},{379,24},
 local spring={{36},{84},{126},{169},{208},{255},{640},{870},{1090}}
 -- Bonus and tube positions are fixed so both networked clients see the same terrain.
 
+-- Minecraft 1.12 instruments, no DFPWM or resource pack.
+local SFX={
+    jump={{0,"pling",.39,10},{2,"pling",.27,15}},
+    land={{0,"basedrum",.27,17}},
+    spring={{0,"bass",.48,14},{1,"pling",.44,11},{2,"pling",.39,19},{4,"pling",.34,24}},
+    stomp={{0,"snare",.47,6},{1,"bass",.39,13}},
+    hit={{0,"snare",.53,7},{2,"bass",.34,5},{4,"bass",.26,1}},
+    fall={{0,"bass",.43,12},{2,"bass",.34,8},{4,"bass",.27,4},{7,"bass",.22,0}},
+    spike={{0,"hat",.54,16},{1,"snare",.4,15},{3,"bass",.36,6}},
+    coin={{0,"pling",.43,17},{2,"bell",.37,22}},
+    bonus={{0,"basedrum",.39,17},{1,"pling",.48,13},{3,"pling",.43,19},{5,"bell",.42,24}},
+    checkpoint={{0,"chime",.44,8},{2,"chime",.43,13},{4,"chime",.41,17},{7,"bell",.36,20}},
+    start={{0,"harp",.42,8},{2,"harp",.43,13},{4,"harp",.42,17},{6,"pling",.39,20}},
+    pause={{0,"harp",.35,12},{3,"harp",.26,7}},
+    resume={{0,"harp",.32,7},{3,"pling",.37,12}},
+    reset={{0,"hat",.38,11},{2,"harp",.33,6},{4,"harp",.30,11}},
+    finish={{0,"bell",.42,13},{3,"bell",.43,20}},
+    win={{0,"pling",.51,13},{2,"pling",.48,17},{4,"pling",.46,20},{7,"bell",.46,24},{10,"harp",.4,20},{13,"bell",.44,24}},
+    step1={{0,"hat",.13,9}},step2={{0,"basedrum",.15,21}},
+    step3={{0,"hat",.16,15}},step4={{0,"snare",.14,21}},
+    step5={{0,"basedrum",.17,11}},step6={{0,"hat",.13,22}},
+    zone1={{0,"harp",.28,10},{4,"harp",.25,17}},
+    zone2={{0,"chime",.32,16},{3,"chime",.29,22}},
+    zone3={{0,"bass",.34,12},{4,"guitar",.30,12}},
+    zone4={{0,"bell",.30,18},{3,"chime",.30,21}},
+    zone5={{0,"basedrum",.37,11},{3,"bass",.34,8}},
+    zone6={{0,"pling",.33,16},{3,"pling",.33,21},{6,"chime",.27,24}},
+}
+local priority={land=1,jump=3,coin=4,bonus=5,stomp=5,checkpoint=5,spring=6,
+    start=6,pause=6,resume=6,reset=7,hit=8,fall=8,spike=8,finish=7,win=9}
+local SOUND_WAKE="skyline_sfx_wake"
+local SOUND_LEVEL="skyline.sound.level"
+local SOUND_DEVICE="skyline.sound.speaker"
+local function speaker(name)
+    if name and peripheral.getType(name)=="speaker" then
+        local device=peripheral.wrap(name)
+        if device and type(device.playNote)=="function" then return device,name end
+    end
+end
+local speakerSides={"right","top","back","bottom","left","front"}
+local localSpeaker={}
+for _,side in ipairs(speakerSides) do localSpeaker[side]=true end
+local function findSpeakers()
+    local found,seen={},{}
+    local function add(name)
+        if seen[name] then return end
+        seen[name]=true
+        local device=speaker(name)
+        if device then
+            found[#found+1]={name=name,device=device}
+        end
+    end
+    local name=settings.get(SOUND_DEVICE)
+    if name and name~="auto" and name~="all" then add(name);return found end
+    for _,side in ipairs(speakerSides) do add(side) end
+    for _,id in ipairs(peripheral.getNames()) do add(id) end
+    return found
+end
+local function soundEngine()
+    local api={}
+    local devices=findSpeakers()
+    local level=(settings.get(SOUND_LEVEL) or "on")
+    local muted=false
+    local clock,serial=0,0
+    local queue={}
+    function api.toggle() muted=not muted;queue={} end
+    function api.wired()
+        local shared={}
+        if not muted and level~="off" then
+            for _,out in ipairs(devices) do
+                if not localSpeaker[out.name] then shared[out.name]=true end
+            end
+        end
+        return shared
+    end
+    function api.add(id,skip)
+        local phrase=SFX[id]
+        if not phrase or #devices==0 or muted or level=="off" then return end
+        if type(skip)=="table" then
+            local available=false
+            for _,out in ipairs(devices) do
+                if localSpeaker[out.name] or skip[out.name]~=true then available=true;break end
+            end
+            if not available then return end
+        else skip=nil end
+        local fire=#queue==0
+        for _,n in ipairs(phrase) do
+            if #queue<48 then
+                serial=serial+1
+                queue[#queue+1]={at=clock+n[1],instrument=n[2],vol=n[3],pitch=n[4],
+                    priority=priority[id] or (id:sub(1,4)=="zone" and 3 or 1),serial=serial,skip=skip}
+            end
+        end
+        if fire then os.queueEvent(SOUND_WAKE) end
+    end
+    function api.worker()
+        local timer
+        while true do
+            local event,id=os.pullEvent()
+            if (event==SOUND_WAKE and not timer) or (event=="timer" and id==timer) then
+                timer=nil
+                if event=="timer" then clock=clock+1 end
+                local best
+                for i=#queue,1,-1 do
+                    local n=queue[i]
+                    if n.at<=clock then
+                        if not best or n.priority>best.priority or
+                            (n.priority==best.priority and n.serial<best.serial) then best=n end
+                        table.remove(queue,i)
+                    end
+                end
+                if best then
+                    local vol=best.vol*(level=="quiet" and .45 or 1)
+                    local refresh,attempted=false,0
+                    for _,out in ipairs(devices) do
+                        if muted then break end
+                        if localSpeaker[out.name] or not best.skip or best.skip[out.name]~=true then
+                            local ok=pcall(out.device.playNote,best.instrument,vol,best.pitch)
+                            if not ok then refresh=true end
+                            attempted=attempted+1
+                            if attempted%24==0 then
+                                -- Let game and network events run during very large fan-outs.
+                                os.queueEvent("skyline_sfx_continue")
+                                repeat
+                                    local e=os.pullEvent()
+                                    if e=="peripheral" or e=="peripheral_detach" then refresh=true end
+                                until e=="skyline_sfx_continue"
+                            end
+                        end
+                    end
+                    if refresh then devices=findSpeakers() end
+                end
+                if #queue>0 then timer=os.startTimer(.05) end
+            elseif event=="peripheral" or event=="peripheral_detach" then devices=findSpeakers() end
+        end
+    end
+    return api
+end
+local soundDemo={"jump","land","step1","step2","step3","step4","step5","step6",
+    "coin","bonus","spring","stomp","hit","fall","spike","checkpoint",
+    "zone1","zone2","zone3","zone4","zone5","zone6","start","pause","resume","reset","finish","win"}
+local function soundCommand(action,name)
+    if action=="test" then
+        local devices=findSpeakers()
+        if #devices==0 then error("Kein Speaker erkannt. Pruefe peripherals.",0) end
+        if settings.get(SOUND_LEVEL)=="off" then error("Ton aus. Erst skyline_sound.lua sound on ausfuehren.",0) end
+        local audio=soundEngine()
+        print("Soundtest auf "..#devices.." Speaker(n):")
+        for _,out in ipairs(devices) do print("  "..out.name) end
+        parallel.waitForAny(function()
+            for _,id in ipairs(soundDemo) do
+                print(id);audio.add(id);sleep(id=="win" and 1 or .42)
+            end
+        end,audio.worker)
+    elseif action=="speaker" and name then
+        if name=="auto" or name=="all" then settings.unset(SOUND_DEVICE)
+        elseif speaker(name) then settings.set(SOUND_DEVICE,name)
+        else error("Kein Speaker mit dem Namen "..name,0) end
+        settings.save()
+    elseif action=="on" or action=="quiet" or action=="off" then
+        settings.set(SOUND_LEVEL,action);settings.save()
+    else
+        local devices=findSpeakers()
+        print("Speaker: "..#devices)
+        for _,out in ipairs(devices) do print("  "..out.name) end
+        print("Ton: "..(settings.get(SOUND_LEVEL) or "on"))
+        print("sound test | on | quiet | off | speaker all/NAME")
+    end
+end
+
 local starter={x=4,y=GROUND-5}
 local PLAYER_W,PLAYER_H=3,5
 local Game={}
@@ -97,7 +267,8 @@ function Game.new()
     return s
 end
 
-local function retry(s)
+local function retry(s,emit,reason)
+    emit(reason)
     s.deaths=s.deaths+1
     s.x,s.y,s.v=checkpoints[s.at],GROUND-PLAYER_H,0
     s.ground,s.coyote,s.jump,s.flash=true,0,0,0.65
@@ -116,12 +287,16 @@ local function catchTop(x,before,after)
     return top
 end
 
-function Game.tick(s,dt,move,shared)
+function Game.tick(s,dt,move,shared,emit)
     if s.phase~="play" then return end
+    local wasGround,previousFall=s.ground,s.v
+    local _,oldZone=region(s.x)
+    local oldCheckpoint=s.at
     s.t=s.t+dt;s.flash=math.max(0,s.flash-dt)
     if s.ground then s.coyote=0.11 else s.coyote=math.max(0,s.coyote-dt) end
     if s.jump>0 and s.coyote>0 then
         s.v,s.ground,s.coyote,s.jump=-40,false,0,0
+        emit("jump")
     else
         s.jump=math.max(0,s.jump-dt)
     end
@@ -137,17 +312,27 @@ function Game.tick(s,dt,move,shared)
             for _,p in ipairs(spring) do
                 if s.x+PLAYER_W>p[1] and s.x<p[1]+3 then
                     s.v,s.ground,s.coyote=-50,false,0
-                    break
+                    emit("spring");break
                 end
             end
         end
     else
         s.y,s.ground=yy,false
     end
-    if s.y>48 then retry(s);return end
+    if s.y>48 then retry(s,emit,"fall");return end
+    local _,newZone=region(s.x)
+    if oldZone~=newZone and (not s.lastZoneSound or s.t-s.lastZoneSound>1.3) then
+        s.lastZoneSound=s.t
+        emit("zone"..newZone)
+    end
+    if landed and s.ground and not wasGround and previousFall>12 then emit("land") end
+    if s.ground and move~=0 and s.t>=(s.nextStep or 0) then
+        emit("step"..newZone);s.nextStep=s.t+.31
+    end
     for i=s.at+1,#checkpoints do
         if s.x>=checkpoints[i] and s.ground then s.at=i end
     end
+    if oldCheckpoint~=s.at then emit("checkpoint") end
     for _,e in ipairs(s.bugs) do
         if e.alive then
             if not shared then
@@ -157,12 +342,13 @@ function Game.tick(s,dt,move,shared)
             if rectOverlap(s.x,s.y,PLAYER_W,PLAYER_H,e.x,32,4,3) then
                 if old<=32.6 and s.v>=0 then
                     e.alive=false;s.y=32-PLAYER_H;s.v=-26;s.ground=false
-                elseif s.flash==0 then retry(s);return end
+                    emit("stomp")
+                elseif s.flash==0 then retry(s,emit,"hit");return end
             end
         end
     end
     for _,p in ipairs(spikes) do
-        if s.flash==0 and rectOverlap(s.x,s.y,PLAYER_W,PLAYER_H,p[1],GROUND-2,p[2],2) then retry(s);return end
+        if s.flash==0 and rectOverlap(s.x,s.y,PLAYER_W,PLAYER_H,p[1],GROUND-2,p[2],2) then retry(s,emit,"spike");return end
     end
     for _,c in ipairs(s.coinsAt) do
         if not c.taken then
@@ -171,13 +357,14 @@ function Game.tick(s,dt,move,shared)
                     s.x+PLAYER_W>c.x and s.x<c.x+3 then
                     c.taken=true;s.coins=s.coins+1
                     s.y,s.v=c.y+2,0
+                    emit("bonus")
                 end
             elseif rectOverlap(s.x-0.25,s.y,PLAYER_W+0.5,PLAYER_H,c.x-0.5,c.y-1,2,2) then
-                c.taken=true;s.coins=s.coins+1
+                c.taken=true;s.coins=s.coins+1;emit("coin")
             end
         end
     end
-    if s.x+PLAYER_W>=FINISH and s.y<GROUND then s.phase="won" end
+    if s.x+PLAYER_W>=FINISH and s.y<GROUND then s.phase="won";emit("finish") end
 end
 
 local function openDisplay(solo)
@@ -191,7 +378,7 @@ local function openDisplay(solo)
     else
         local names=settings.get(WALL_SETTING)
         if type(names)~="table" or #names~=COLS*ROWS then
-            error("Auf A zuerst tape_video wallsetup ausfuehren. Alternativ: skyline solo",0)
+            error("Auf A zuerst tape_video wallsetup ausfuehren. Alternativ: skyline_sound.lua terminal",0)
         end
         local used={}
         for i,name in ipairs(names) do
@@ -1457,6 +1644,11 @@ end
 
 local function networkHost(client,low)
     local closeRadio=openRadio()
+    local audio=soundEngine()
+    local cues={}
+    local function emit(id)
+        if #cues<16 then cues[#cues+1]=id end
+    end
     local wall,preview,timer
     local ok,err=pcall(function()
         wall=openDisplay(false)
@@ -1495,11 +1687,15 @@ local function networkHost(client,low)
                     if id==keys.q then return end
                     down[id]=true
                     if not repeatKey then
-                        if id==keys.r then reset();wanted=true
+                        if id==keys.m then audio.toggle()
+                        elseif id==keys.r then reset();wanted=true;emit("reset")
                         elseif id==keys.enter then
                             if phase=="won" then reset() end
-                            if frame-seen<=18 then phase="play";wanted=true end
-                        elseif id==keys.p and phase=="play" then phase="paused";wanted=true
+                            if frame-seen<=18 and phase~="play" then
+                                emit(phase=="paused" and "resume" or "start")
+                                phase="play";wanted=true
+                            end
+                        elseif id==keys.p and phase=="play" then phase="paused";wanted=true;emit("pause")
                         elseif jumpKey(id) and phase=="play" then a.jump=0.15 end
                     end
                 elseif event=="key_up" then down[id]=nil
@@ -1511,18 +1707,28 @@ local function networkHost(client,low)
                     frame=frame+1
                     local connected=frame-seen<=18
                     if connected~=wasConnected then wanted=true;wasConnected=connected end
-                    if not connected and phase=="play" then phase="paused" end
+                    if not connected and phase=="play" then phase="paused";emit("pause") end
                     if phase=="play" then
                         local moveA,green=control(down),moveB
                         if (a.x-b.x)*moveA>=42 then moveA=0 end
                         if (b.x-a.x)*green>=42 then green=0 end
                         local redActive=a.phase=="play"
-                        Game.tick(a,STEP,moveA)
-                        Game.tick(b,STEP,green,redActive)
-                        if a.phase=="won" and b.phase=="won" then phase="won";wanted=true end
+                        Game.tick(a,STEP,moveA,false,emit)
+                        Game.tick(b,STEP,green,redActive,emit)
+                        if a.phase=="won" and b.phase=="won" then phase="won";wanted=true;emit("win") end
                     end
-                    if wanted or phase=="play" or frame%5==0 then
+                    if wanted or phase=="play" or frame%5==0 or #cues>0 then
                         latest=snapshot(a,b,phase,connected)
+                        if #cues>0 then
+                            local batch,used={},{}
+                            for _,id in ipairs(cues) do
+                                if not used[id] then
+                                    batch[#batch+1]=id;used[id]=true;audio.add(id)
+                                end
+                            end
+                            latest.fx,latest.fxFrame,latest.fxWired=batch,frame,audio.wired()
+                            cues={}
+                        end
                         if connected then rednet.send(client,latest,PROTO) end
                         if wanted or phase=="play" then
                             local now=view(previewModel,latest,false,false)
@@ -1543,7 +1749,7 @@ local function networkHost(client,low)
         render(preview,view(previewModel,latest,false,false),true,false)
         parallel.waitForAny(update,painter(wall,wallModel,function()
             local s=pending;pending=nil;return s
-        end,low,meter))
+        end,low,meter),audio.worker)
     end)
     if timer then os.cancelTimer(timer) end
     if preview then preview.restore() end
@@ -1554,6 +1760,7 @@ end
 
 local function networkClient(host)
     local closeRadio=openRadio()
+    local audio=soundEngine()
     local preview,timer
     local ok,err=pcall(function()
         preview=openDisplay(true)
@@ -1568,10 +1775,13 @@ local function networkClient(host)
         send()
         timer=os.startTimer(STEP)
         render(preview,model,true,false)
+        local lastFx=0
+        local function receive()
         while true do
             local e,a,b,c=os.pullEvent()
             if e=="key" then
                 if a==keys.q then break end
+                if a==keys.m and not b then audio.toggle() end
                 down[a]=true
                 if not b and jumpKey(a) then jumps=(jumps+1)%1000000 end
                 send()
@@ -1579,6 +1789,12 @@ local function networkClient(host)
                 down[a]=nil;send()
             elseif e=="rednet_message" and a==host and c==PROTO and validState(b,model) then
                 last,quiet=b,0
+                if type(b.fx)=="table" and number(b.fxFrame,1,1e12) and b.fxFrame>lastFx then
+                    lastFx=b.fxFrame
+                    for i=1,16 do
+                        if type(b.fx[i])=="string" then audio.add(b.fx[i],b.fxWired) end
+                    end
+                end
                 render(preview,view(model,last,true,false),true,false)
             elseif e=="timer" and a==timer then
                 timer=os.startTimer(STEP)
@@ -1586,11 +1802,14 @@ local function networkClient(host)
                 quiet=quiet+1
                 if frame%3==0 then send() end
                 if quiet==26 then
+                    lastFx=0
                     model.phase,model.overlay="ready","Computer A nicht erreichbar"
                     render(preview,model,true,false)
                 end
             elseif e=="peripheral_detach" and a=="left" then error("Ender Modem links getrennt.",0) end
         end
+        end
+        parallel.waitForAny(receive,audio.worker)
     end)
     if timer then os.cancelTimer(timer) end
     if preview then preview.restore() end
@@ -1599,6 +1818,7 @@ local function networkClient(host)
 end
 
 local function play(solo,low,wallOnly)
+    local audio=soundEngine()
     local d=openDisplay(solo)
     local preview
     if not solo and not wallOnly then
@@ -1659,18 +1879,20 @@ local function play(solo,low,wallOnly)
                 if a==keys.q then break end
                 down[a]=true
                 if not b then
-                    if a==keys.enter then
-                        if s.phase=="ready" or s.phase=="paused" then s.phase="play"
-                        elseif s.phase=="won" then s=Game.new();s.phase="play" end
+                    if a==keys.m then audio.toggle()
+                    elseif a==keys.enter then
+                        if s.phase=="ready" or s.phase=="paused" then
+                            audio.add(s.phase=="paused" and "resume" or "start");s.phase="play"
+                        elseif s.phase=="won" then s=Game.new();s.phase="play";audio.add("start") end
                         dirty=true
                     elseif a==keys.p then
-                        if s.phase=="play" then s.phase="paused"
-                        elseif s.phase=="paused" then s.phase="play" end
+                        if s.phase=="play" then s.phase="paused";audio.add("pause")
+                        elseif s.phase=="paused" then s.phase="play";audio.add("resume") end
                         dirty=true
                     elseif a==keys.r then
-                        s=Game.new();s.phase="play";dirty=true
+                        s=Game.new();s.phase="play";dirty=true;audio.add("reset")
                     elseif a==keys.space or a==keys.w or a==keys.up then
-                        if s.phase=="ready" then s.phase="play";dirty=true end
+                        if s.phase=="ready" then s.phase="play";dirty=true;audio.add("start") end
                         s.jump=0.13
                     end
                 end
@@ -1680,7 +1902,9 @@ local function play(solo,low,wallOnly)
                 local l=down[keys.a] or down[keys.left]
                 local r=down[keys.d] or down[keys.right]
                 local before=s.phase
-                Game.tick(s,STEP,(r and 1 or 0)-(l and 1 or 0))
+                Game.tick(s,STEP,(r and 1 or 0)-(l and 1 or 0),false,function(id)
+                    audio.add(id=="finish" and "win" or id)
+                end)
                 frame=frame+1
                 local changed=dirty or before~=s.phase
                 if preview and (changed or s.phase=="play") then
@@ -1694,13 +1918,13 @@ local function play(solo,low,wallOnly)
             elseif event=="peripheral_detach" and not solo then
                 for _,q in ipairs(d.targets) do if q.name==a then error("Ein Monitor wurde getrennt: "..a,0) end end
             elseif event=="term_resize" and (solo or preview) then
-                error("Terminalgroesse geaendert. Starte skyline solo erneut.",0)
+                error("Terminalgroesse geaendert. Starte das Spiel erneut.",0)
             end
         end
     end
     local ok,err
-    if solo then ok,err=pcall(run)
-    else ok,err=pcall(parallel.waitForAny,run,renderWall) end
+    if solo then ok,err=pcall(parallel.waitForAny,run,audio.worker)
+    else ok,err=pcall(parallel.waitForAny,run,renderWall,audio.worker) end
     if timer then os.cancelTimer(timer) end
     d.restore()
     if preview then preview.restore() end
@@ -1711,13 +1935,21 @@ local function play(solo,low,wallOnly)
 end
 
 local ok,why=pcall(function()
-    if args[1]=="host" then networkHost(radioId(args[2]),args[3]=="low")
+    if args[1]=="sound" then soundCommand(args[2],args[3])
+    elseif args[1]=="version" then print("Skyline Expedition | Komplettgrafik + alle Speaker")
+    elseif args[1]=="host" then networkHost(radioId(args[2]),args[3]=="low")
     elseif args[1]=="join" then networkClient(radioId(args[2]))
-    elseif not args[1] or args[1]=="solo" or args[1]=="low" or args[1]=="wall" then
-        play(args[1]=="solo",args[1]=="low",args[1]=="wall")
+    elseif args[1]=="solo" or args[1]=="terminal" then
+        local wall=settings.get(WALL_SETTING)
+        local wallConfigured=type(wall)=="table" and #wall==COLS*ROWS
+        local terminalOnly=args[1]=="terminal" or not wallConfigured
+        play(terminalOnly,args[2]=="low",false)
+    elseif not args[1] or args[1]=="low" or args[1]=="wall" then
+        play(false,args[1]=="low",args[1]=="wall")
     else
-        print("skyline | skyline low | skyline solo | skyline wall")
-        print("skyline host ID-VON-B [low] | skyline join ID-VON-A")
+        print("skyline_sound.lua | solo [low] | terminal | low | wall | sound | version")
+        print("skyline_sound.lua host ID-VON-B [low]")
+        print("skyline_sound.lua join ID-VON-A")
     end
 end)
 if not ok then printError(tostring(why)) end
