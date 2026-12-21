@@ -1,7 +1,7 @@
 TEKKIT-VIDEOPLAYER: 60 MINUTEN / 96 kHz
 =======================================
 - Video: maximal 60 Minuten pro einzelnes YouTube-Video.
-- Ton: 96 kHz Mono-DFPWM auf tape_drive_19; Tempo 2.0 beim Abspielen.
+- Ton: 96 kHz Mono-DFPWM auf tape_drive_(tapedrive ID); Tempo 2.0 beim Abspielen.
   Tonhoehe und Songtempo bleiben richtig, da die Datei mit 96 kHz
   aufgenommen wird. Nach Ende setzt der Player das Laufwerk zurueck.
 - Eine Stunde benoetigt bis zu 43.200.000 Byte. Eine Kassette mit nominell
@@ -27,6 +27,8 @@ UPDATE
        tape_video "DEIN-YOUTUBE-LINK" hd
    Bei mehreren Monitoren: tape_video "DEIN-YOUTUBE-LINK" monitor_7 hd
    (monitor_7 durch den Namen aus peripherals ersetzen). Mit JA bestaetigen.
+
+   48x max size monitor, einfach alle mit einem kabel modem verbinden und dann: tape_video wallsetup und alle bildschirme einmal anklicken, von oben links anfangen dann bis ganz nach rechts und dann solange bis man unten rechts ankommt
 
 BEI LANGEN VIDEOS
 - Bridge und Tunnel offen lassen. Die Bilddaten werden beim Abspielen
