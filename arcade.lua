@@ -3762,7 +3762,7 @@ local function advance(g,retry)
 end
 local function pack(s,seq)
     local p={}
-    for i,o in ipairs(s.people) do p[i]={o.p,o.x,o.v,o.item,o.finish,o.hit>0,o.boost>0,false,o.energy,o.machine,o.air,o.finishTime,o.bestLap} end
+    for i,o in ipairs(s.people) do p[i]={o.p,o.x,o.v,o.item,o.finish,o.hit>0,o.boost>0,false,o.energy,o.machine,o.air,o.finishTime,o.bestLap,o.boost} end
     return {course=s.course,p=p,ob={},ready="",state=s.state,count=s.count or 0,clock=s.clock,fx=next(s.fx) and s.fx or nil,seq=seq,
         joined=s.joined,best=s.best,cup=s.cup,raceNumber=s.raceNumber,scores={s.scores[1],s.scores[2]},tries=s.tries,players=s.players}
 end
@@ -3777,7 +3777,7 @@ local function valid(s)
     for _,p in ipairs(s.p) do
         if type(p)~="table" or not finite(p[1],-40,D*LAPS+1) or not finite(p[2],-2,2)
             or not finite(p[3],0,250) or not finite(p[4],0,3) or p[4]%1~=0 or not finite(p[5],0,N+1)
-            or not finite(p[9],0,100) or not finite(p[10],1,4) or p[10]%1~=0 or not finite(p[11],0,1) or not finite(p[12],0,1e9) or not finite(p[13],0,1e9) then return false end
+            or not finite(p[9],0,100) or not finite(p[10],1,4) or p[10]%1~=0 or not finite(p[11],0,1) or not finite(p[12],0,1e9) or not finite(p[13],0,1e9) or (p[14]~=nil and not finite(p[14],0,2.8)) then return false end
     end
     return true
 end
@@ -4204,6 +4204,28 @@ local function skyView(W,H,horizon,course)
     skyCache[key]=sky
     return sky
 end
+-- Animated twin plasma exhausts, built once and scaled by the sprite rasterizer.
+local JET_PLUMES={}
+for frame=0,5 do
+    local art={}
+    for y=1,20 do
+        local row={}
+        for x=1,52 do
+            local dx=math.min(math.abs(x-12.5),math.abs(x-40.5))
+            local len=15+(frame+(x<26 and 0 or 2))%6
+            local t=(y-1)/len
+            local width=4.4*math.max(0,1-t)^.70
+            local ink="."
+            if t<1 and dx<width then
+                ink=dx<width*.34 and t<.69 and "0" or dx<width*.73 and "3" or "9"
+            elseif t<1 and dx<width+1 and (x+y+frame)%4==0 then ink="b"
+            elseif t>=1 and t<1.17 and dx<1.3 and (y+frame)%3==0 then ink="3" end
+            row[x]=ink
+        end
+        art[y]=table.concat(row)
+    end
+    JET_PLUMES[frame+1]=art
+end
 local function render(d,s,index,off,h,yieldRows)
     local w=d.w;local W,H=w*2,h*3
     local track=COURSES[s.course];local theme=THEME[track.theme]
@@ -4243,7 +4265,14 @@ local function render(d,s,index,off,h,yieldRows)
         end
     end
     local objects={}
-    local function add(dist,x,shape,tone,factor,scenic,air)
+    local active=p[7] and p[5]==0
+    local phase=math.floor(s.clock*20)
+    local function exhaust(x,y,wid,hei,racer)
+        local frame=(phase+racer*2)%6+1
+        local length=math.max(3,math.floor(hei*(.54+.07*(frame%3))))
+        objects[#objects+1]={z=nil,x=x,y=y+math.floor(hei*.78),w=wid,h=length,a=JET_PLUMES[frame]}
+    end
+    local function add(dist,x,shape,tone,factor,scenic,air,boost,racer)
         local z=(dist-p[1])%D+20
         if z>=21 and z<275 then
             local sx,sy,half=project(z,x)
@@ -4251,29 +4280,35 @@ local function render(d,s,index,off,h,yieldRows)
             local hei=math.max(2,math.floor(wid*(#shape/#shape[1])*1.15))
             local left=math.floor(sx-wid/2)
             if left+wid-1>=1 and left<=W then
-                objects[#objects+1]={z=z,x=left,y=math.floor(sy-hei+1-(air or 0)*hei*.65),w=wid,h=hei,a=shape,c=tone,scenic=scenic}
+                objects[#objects+1]={z=z,x=left,y=math.floor(sy-hei+1-(air or 0)*hei*.65),w=wid,h=hei,a=shape,c=tone,scenic=scenic,boost=boost,racer=racer}
             end
         end
     end
-    for j,o in ipairs(s.p) do if j~=index and o[5]==0 then add(o[1],o[2],HOVERS[o[10]],MACHINES[o[10]].tone,.37,false,o[11]) end end
+    for j,o in ipairs(s.p) do if j~=index and o[5]==0 then add(o[1],o[2],HOVERS[o[10]],MACHINES[o[10]].tone,.37,false,o[11],o[7],j) end end
     for j,o in ipairs(track.boxes) do if s.ready:sub(j,j)=="1" then add(o.dist,o.x,BOX,nil,.17) end end
     for _,o in ipairs(s.ob) do add(o[2],o[3],o[1]==2 and ORB or TRAP,nil,.12) end
     for _,o in ipairs(track.scenery) do add(o.dist,o.x,theme.props[o.kind],nil,theme.size[o.kind],true) end
     table.sort(objects,function(a,b)return a.z>b.z end)
+    local sorted=objects;objects={}
+    for _,obj in ipairs(sorted) do
+        if obj.boost then exhaust(obj.x,obj.y,obj.w,obj.h,obj.racer) end
+        objects[#objects+1]=obj
+    end
     local myw=math.max(20,math.min(75,math.floor(W*.145)))
     local myh=math.max(11,math.min(math.floor(H*.29),math.floor(myw*.52)))
     local myx=math.floor(centre+p[2]*W*.105-myw*.5)
     if p[5]~=N+1 and (not p[6] or math.floor(s.clock*14)%2==0) then
-        if p[7] or p[8] then
-            objects[#objects+1]={x=myx-4,y=H-7,w=myw+8,h=4,a=SPARK}
-        end
-        objects[#objects+1]={x=myx,y=H-myh-6-math.floor(p[11]*myh*.65),w=myw,h=myh,a=HOVERS[p[10]],c=MACHINES[p[10]].tone}
+        local lift=active and math.max(3,math.floor(myh*.44)) or 0
+        local myy=H-myh-6-math.floor(p[11]*myh*.65)-lift
+        if active then exhaust(myx,myy,myw,myh,index) end
+        objects[#objects+1]={x=myx,y=myy,w=myw,h=myh,a=HOVERS[p[10]],c=MACHINES[p[10]].tone}
     end
     local label=index==1 and "A" or "B"
     local place=p[5]==N+1 and "OUT" or s.cup==-1 and ("%.1fs"):format(p[12]>0 and p[12] or s.clock) or "#"..rank(s,index).."/8"
     local title=track.name.." "..label.." "..place.." R"..math.min(LAPS,math.floor(math.max(0,p[1])/D)+1).."/"..LAPS
     if s.cup>0 and w>=70 then title=title.."   GP "..s.raceNumber.."/5  PTS "..s.scores[index].."  RETRIES "..s.tries end
     local status=("%03d km/h   POWER %3d%%   JET %d"):format(math.floor(p[3]*3.2),math.floor(p[9]),p[4])
+    if active then status=status..("   JET ACTIVE %.1fs"):format(p[14] or 0) end
     if w>=70 then status=status.."   "..MACHINES[p[10]].name end
     if s.cup==-1 and s.best and w>=70 then status=status..("   RECORD %.1fs"):format(s.best) end
     local notice
@@ -4289,6 +4324,24 @@ local function render(d,s,index,off,h,yieldRows)
         elseif not qualified then notice="ELIMINATED / ENTER: RETRY"
         else notice="POINTS "..s.scores[index].." / ENTER: NEXT TRACK" end
     elseif p[5]>0 then notice=p[5]==N+1 and "POWER EMPTY / RETIRED" or "FINISH: "..place end
+    local motion={}
+    if active then
+        local span=math.max(1,H-horizon-7)
+        for k=1,14 do
+            local side=(k%2==0) and -1 or 1
+            local t=((phase*(.048+(k%3)*.008)+k*.137)%1)
+            local length=.08+.13*t
+            local slope=.31+(k%4)*.068
+            local first=math.max(horizon+1,math.floor(horizon+t*span))
+            local last=math.min(H-6,math.floor(horizon+(t+length)*span))
+            for y=first,last do
+                local depth=(y-horizon)/span
+                local x=math.floor(centre+side*W*(.18+slope*depth))
+                local r=motion[y] or {};motion[y]=r
+                r[#r+1]={x=x,w=depth>.58 and 2 or 1,c=(k%4==0 and "0" or k%3==0 and "9" or "3")}
+            end
+        end
+    end
     local function scan(py,marks,sprites)
         local row
         local occluders
@@ -4421,6 +4474,9 @@ local function render(d,s,index,off,h,yieldRows)
                 end
             end
         end
+        if motion[py] then
+            for _,line in ipairs(motion[py]) do paint(line.x,line.x+line.w,line.c) end
+        end
         for _,o in ipairs(sprites) do
             if py>=o.y and py<o.y+o.h then
                 local src=o.a[1+math.floor((py-o.y)*#o.a/o.h)]
@@ -4457,10 +4513,18 @@ local function render(d,s,index,off,h,yieldRows)
         elseif y==h then
             t=centerText(status,w);fg=flat(p[7] and "3" or p[4]>0 and "4" or "0",w);bg=flat("f",w)
         elseif y==h-1 then
-            local bw=math.max(8,math.floor(w*.40));local fill=math.floor(bw*p[9]/100)
+            local bw=math.max(1,math.floor(w*.40));local fill=math.floor(bw*p[9]/100)
             local bar=flat(p[9]<30 and "e" or "5",fill)..flat("7",bw-fill)
-            local l=math.floor((w-bw)/2)
-            t=flat(" ",w);fg=flat("0",w);bg=flat("f",l)..bar..flat("f",w-l-bw)
+            t=flat(" ",w);fg=flat("0",w)
+            if active and w>=24 then
+                local jw=math.floor(w*.32)
+                local jf=clamp(math.ceil(jw*(p[14] or 2.8)/2.8),0,jw)
+                local l=math.floor((w-bw-jw-3)/2)
+                bg=flat("f",l)..bar..flat("f",3)..flat("3",jf)..flat("9",jw-jf)..flat("f",w-l-bw-jw-3)
+            else
+                local l=math.floor((w-bw)/2)
+                bg=flat("f",l)..bar..flat("f",w-l-bw)
+            end
         elseif notice and y==math.floor(h*.50) then
             t=centerText(notice,w);fg=flat("4",w);bg=flat("f",w)
         else
