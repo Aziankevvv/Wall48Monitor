@@ -4761,8 +4761,8 @@ local function closeMenuWall()
 end
 local WALL_SETTING="tape_video.wall48"
 local PW,PH,COLS,ROWS=32,16,8,6
-local palette={0xfff0ce,0xff884f,0xf38aca,0x71ebf1,0xffd24b,0x63ed82,0xffb7d4,0x393e47,
-    0x7d91a0,0x287a87,0x7450a4,0x272c63,0x802f61,0x264f54,0xff424f,0x121624}
+local palette={0xfff7df,0xff884b,0xff4d9b,0x46f2ed,0xffdc63,0x84ef89,0xffb6bb,0x243156,
+    0x8996c8,0x126987,0x9764f6,0x151937,0x59387e,0x3543a3,0xff414c,0x090d21}
 local unpack=table.unpack or unpack
 local function openDisplay(solo)
     local targets={}
@@ -4860,132 +4860,1113 @@ local miniFont={
     ["6"]={14,16,16,30,17,17,14},["7"]={31,1,2,4,8,8,8},["8"]={14,17,17,14,17,17,14},
     ["9"]={14,17,17,15,1,1,14},["/"]={1,1,2,4,8,16,16},["-"]={0,0,0,31,0,0,0},
 }
-local function showMenuWall(title,items,selected,footer)
-    -- B does not paint A's public wall while choosing Beitreten.
-    if os.getComputerID()==(settings.get("tekkit_arcade.join_id") or JOIN_ID) then return end
-    if not menuWall then
-        local names=settings.get(WALL_SETTING)
-        if type(names)~="table" or #names~=COLS*ROWS then return end
-        local ok,d=pcall(openDisplay,false)
-        if not ok then return end
-        menuWall=d
+
+-- The wall is 8 x 6 panels. Each cell has six individually addressed dots.
+-- Keep the physical margins out of the hit map (some panels have a spare column).
+local floor,min,max,abs=math.floor,math.min,math.max,math.abs
+local function wallPoint(d,name,x,y)
+    if not d then return end
+    for i,q in ipairs(d.targets) do
+        if q.name==name then
+            x,y=x-q.x,y-q.y
+            if q.extra and x==PW+1 then x=PW end
+            if x<1 or x>PW or y<1 or y>PH then return end
+            return ((i-1)%COLS*PW+x-1)*2, (floor((i-1)/COLS)*PH+y-1)*3+1
+        end
     end
-    local ok=pcall(function()
-        local w,h=menuWall.w,menuWall.h
-        local blank=(" "):rep(w)
-        local white=("0"):rep(w)
-        local function fill(row,l,r,c)
-            l=math.max(l,1);r=math.min(r,w)
-            if l<=r then return row:sub(1,l-1)..c:rep(r-l+1)..row:sub(r+1) end
-            return row
+end
+miniFont[":"]={0,4,4,0,4,4,0}
+miniFont["."]={0,0,0,0,0,4,4}
+miniFont["("]={2,4,8,8,8,4,2}
+miniFont[")"]={8,4,2,2,2,4,8}
+miniFont["+"]={0,4,4,31,4,4,0}
+miniFont["&"]={12,18,20,8,21,18,13}
+miniFont["%"]={17,2,4,4,8,16,17}
+miniFont[">"]={16,8,4,2,4,8,16}
+
+-- ComputerCraft mosaic characters store the bottom right dot as background.
+-- Keep the main fill and the brightest edge when more than two inks meet.
+local tileCache,cacheSize={},0
+local inkWeight={["0"]=9,["4"]=8,["3"]=7,["5"]=6,["6"]=5,["2"]=4,["1"]=3,e=3,a=2}
+local function tile(sig)
+    local found=tileCache[sig]
+    if found then return found end
+    local dots,hits={},{}
+    local main,edge,n,best=nil,nil,0,0
+    for i=1,6 do
+        local c=sig:sub(i,i)
+        dots[i]=c
+        hits[c]=(hits[c] or 0)+1
+        if hits[c]>n then main,n=c,hits[c] end
+    end
+    local code=0
+    if n<6 then
+        for i=1,6 do
+            local c=dots[i]
+            local score=hits[c]*3+(inkWeight[c] or 0)
+            if c~=main and score>best then edge,best=c,score end
         end
-        local function largeRow(label,py,scale,fg,bg)
-            local blocks={}
-            for i=1,#label do
-                local ch=miniFont[label:sub(i,i)] or nil
-                local n=ch and ch[py] or 0
-                for bit=4,0,-1 do
-                    local on=math.floor(n/2^bit)%2==1
-                    blocks[#blocks+1]=(on and fg or bg):rep(scale)
+        for i=1,5 do if dots[i]==edge then code=code+2^(i-1) end end
+        if dots[6]==edge then code=31-code;main,edge=edge,main end
+    end
+    local item={code==0 and " " or string.char(128+code),edge or main,main}
+    if cacheSize>=4096 then tileCache,cacheSize={},0 end
+    tileCache[sig]=item;cacheSize=cacheSize+1
+    return item
+end
+local function canvas(d)
+    local W,H=d.w*2,d.h*3
+    local p={w=W,h=H}
+    local rows,still,dirty,old,packed={},{},{},{},{}
+    for y=0,H-1 do rows[y]=("f"):rep(W) end
+    -- Track only the spans changed since the previous frame. Reuse the
+    -- background and the packed blit strings for the rest of the picture.
+    local function mark(r,x,z)
+        local span=dirty[r]
+        if span then span[1]=min(span[1],x);span[2]=max(span[2],z)
+        else dirty[r]={x,z} end
+    end
+    local function rect(x,y,w,h,c)
+        local a,z=max(0,floor(x)),min(W-1,floor(x+w-1))
+        local t,b=max(0,floor(y)),min(H-1,floor(y+h-1))
+        if z<a or b<t then return end
+        local s=c:rep(z-a+1)
+        for j=t,b do
+            local r=rows[j]
+            rows[j]=r:sub(1,a)..s..r:sub(z+2)
+        end
+        for k=floor(t/3),floor(b/3) do mark(k,a,z) end
+    end
+    p.rect=rect
+    function p.line(x,y,u,v,c)
+        local len=max(1,abs(u-x),abs(v-y))
+        for i=0,len do rect(x+(u-x)*i/len+.5,y+(v-y)*i/len+.5,1,1,c) end
+    end
+    function p.disc(x,y,r,c)
+        for v=-r,r do
+            local dx=floor(math.sqrt(r*r-v*v))
+            rect(x-dx,y+v,dx*2+1,1,c)
+        end
+    end
+    function p.frame(x,y,w,h,c,s)
+        s=s or 1
+        rect(x,y,w,s,c);rect(x,y+h-s,w,s,c)
+        rect(x,y+s,s,h-2*s,c);rect(x+w-s,y+s,s,h-2*s,c)
+    end
+    function p.text(x,y,label,c,s)
+        s=s or 1
+        label=label:upper()
+        for i=1,#label do
+            local glyph=miniFont[label:sub(i,i)]
+            if glyph then
+                for j,bits in ipairs(glyph) do
+                    for k=0,4 do
+                        if floor(bits/2^(4-k))%2==1 then rect(x+k*s,y+(j-1)*s,s,s,c) end
+                    end
                 end
-                blocks[#blocks+1]=bg:rep(scale)
             end
-            return table.concat(blocks)
+            x=x+6*s
         end
-        local function labelRow(base,str,y,start,scale,fg,bg)
-            if y<start or y>=start+7 then return base end
-            str=str:upper()
-            local stripe=largeRow(str,y-start+1,scale,fg,bg)
-            local l=math.floor((w-#stripe)/2)+1
-            return base:sub(1,l-1)..stripe..base:sub(l+#stripe)
-        end
-        for y=1,h do
-            local t=blank
-            local bg=("f"):rep(w)
-            if y>=7 and y<=22 then
-                local x=math.floor((y-7)*.8)
-                bg=fill(bg,17+x,w-16-x,y%4==0 and "9" or "b")
-                bg=labelRow(bg,"TEKKIT ARCADE",y,11,2,"0",y%4==0 and "9" or "b")
-            elseif y==24 or y==26 or y==85 then bg=fill(bg,43,w-42,y==26 and "9" or "3")
-            elseif y>=28 and y<=34 then
-                bg=labelRow(bg,title,y,28,1,"4","f")
-            end
-            for i,item in ipairs(items) do
-                local first=37+(i-1)*(#items>3 and 10 or 15)
-                if y>=first and y<=first+8 then
-                    local active=i==selected
-                    local color=active and "9" or "7"
-                    bg=fill(bg,37,w-36,color)
-                    bg=fill(bg,35,38,active and "3" or "8")
-                    bg=fill(bg,w-37,w-34,active and "3" or "8")
-                    bg=labelRow(bg,tostring(i).." / "..item,y,first+1,1,active and "0" or "8",color)
+    end
+    function p.center(x,y,label,c,s)
+        p.text(floor(x-(#label*6-1)*(s or 1)/2),y,label,c,s)
+    end
+    function p.sample(x,y)
+        return rows[y]:sub(x+1,x+1)
+    end
+    function p.snapshot()
+        local picture={}
+        for y=0,H-1 do picture[y]=rows[y] end
+        return function()
+            for y=0,H-1 do
+                if rows[y]~=picture[y] then
+                    rows[y]=picture[y];mark(floor(y/3),0,W-1)
                 end
             end
-            if y==89 or y==92 then
-                local label=y==89 and "ARROWS / ENTER   |   Q BACK" or (footer or "")
-                local l=math.max(0,math.floor((w-#label)/2))
-                t=(" "):rep(l)..label..(" "):rep(math.max(0,w-l-#label));t=t:sub(1,w)
-            end
-            menuWall.row(y,t,white,bg)
         end
-    end)
-    if not ok then closeMenuWall() end
+    end
+    function p.freeze()
+        for y=0,H-1 do still[y]=rows[y] end
+    end
+    function p.reset()
+        for r in pairs(old) do
+            local y=r*3
+            rows[y],rows[y+1],rows[y+2]=still[y],still[y+1],still[y+2]
+        end
+    end
+    function p.show()
+        local nextDirty={}
+        for r,v in pairs(dirty) do nextDirty[r]={v[1],v[2]} end
+        for r,v in pairs(old) do mark(r,v[1],v[2]) end
+        for r,span in pairs(dirty) do
+            local u,v,w=rows[r*3],rows[r*3+1],rows[r*3+2]
+            local first,last=floor(span[1]/2),floor(span[2]/2)
+            local t,f,b={},{},{}
+            local prev=packed[r]
+            if not prev then first,last=0,d.w-1 end
+            -- Distant moving gates often share a row. Copy unchanged
+            -- runs between them from the previous frame, without repacking.
+            local i=0
+            for x=first,last,12 do
+                local z=min(x+11,last)
+                local left,right=x*2+1,z*2+2
+                if prev and u:sub(left,right)==prev[4]:sub(left,right)
+                    and v:sub(left,right)==prev[5]:sub(left,right)
+                    and w:sub(left,right)==prev[6]:sub(left,right) then
+                    i=i+1
+                    t[i]=prev[1]:sub(x+1,z+1)
+                    f[i]=prev[2]:sub(x+1,z+1)
+                    b[i]=prev[3]:sub(x+1,z+1)
+                else
+                    for a=left,right,2 do
+                        local glyph=tile(u:sub(a,a+1)..v:sub(a,a+1)..w:sub(a,a+1))
+                        i=i+1
+                        t[i],f[i],b[i]=glyph[1],glyph[2],glyph[3]
+                    end
+                end
+            end
+            local function join(parts,n)
+                local s=table.concat(parts)
+                if not prev then return s end
+                return prev[n]:sub(1,first)..s..prev[n]:sub(last+2)
+            end
+            local text,fg,bg=join(t,1),join(f,2),join(b,3)
+            if not prev or prev[1]~=text or prev[2]~=fg or prev[3]~=bg then
+                d.row(r+1,text,fg,bg)
+            end
+            packed[r]={text,fg,bg,u,v,w}
+        end
+        old,dirty=nextDirty,{}
+    end
+    function p.bake()
+        p.freeze();p.show();old={}
+    end
+    return p
+end
+local function sparkle(p,x,y,c)
+    p.rect(x-2,y,5,1,c);p.rect(x,y-2,1,5,c)
 end
 
+local function isClient()
+    return os.getComputerID()==(settings.get("tekkit_arcade.join_id") or JOIN_ID)
+end
+local speakers={}
+local soundLevel=settings.get("skyline.sound.level","on")
+local muted=settings.get("tekkit_arcade.mute",false) or soundLevel=="off"
+local function refreshSpeakers()
+    speakers={}
+    local choice=settings.get("skyline.sound.speaker")
+    for _,name in ipairs(peripheral.getNames()) do
+        if peripheral.getType(name)=="speaker" and
+            (not choice or choice=="all" or choice=="auto" or choice==name) and
+            (not isClient() or not name:find("_",1,true)) then
+            local s=peripheral.wrap(name)
+            if s and s.playNote then speakers[#speakers+1]=s end
+        end
+    end
+end
+local function tone(note,voice,volume)
+    if muted or not note or note<0 then return end
+    for _,s in ipairs(speakers) do
+        pcall(s.playNote,voice or "harp",(volume or .45)*(soundLevel=="quiet" and .45 or 1),note)
+    end
+end
+local function toggleAudio()
+    muted=not muted
+    if not muted and soundLevel=="off" then
+        soundLevel="on";settings.set("skyline.sound.level","on")
+    end
+    settings.set("tekkit_arcade.mute",muted);settings.save()
+    tone(19)
+end
+local function audioLabel()
+    return muted and "Muted" or (#speakers==0 and "No speaker" or "Sound on")
+end
+local function hit(list,x,y)
+    if x then
+        for _,b in ipairs(list) do
+            if x>=b[1] and x<b[1]+b[3] and y>=b[2] and y<b[2]+b[4] then return b[5] end
+        end
+    end
+end
+
+
+-- Four little pixel landscapes, drawn once per page. All coordinates in
+-- these scenes are relative to the inside of a 230 x 60 viewport.
+local games={"Skyline Expedition","Neonpass Kart","Hyper Zero","Pulsebound"}
+local accents={"4","2","3","5"}
+local function landscape(p,id,x,y)
+    local function box(a,b,w,h,c)
+        p.rect(x+max(0,a),y+max(0,b),min(a+w,230)-max(0,a),min(b+h,60)-max(0,b),c)
+    end
+    local function line(a,b,u,v,c) p.line(x+a,y+b,x+u,y+v,c) end
+    local function orb(a,b,r,c) p.disc(x+a,y+b,r,c) end
+    local function stars(n,c)
+        for i=1,n do box(i*73%226,(i*17+i*i*3)%23,1+i%2,1,c) end
+    end
+    local function city(floorY,base,window,seed)
+        for j=0,22 do
+            local a=j*10
+            local h=5+((j*37+seed*j*j+seed)%24)
+            box(a,floorY-h,9,h,base)
+            if j%3==2 then box(a+4,floorY-h-6,1,7,base);box(a+4,floorY-h-7,1,1,"2") end
+            for b=3,h-2,4 do
+                if (b+j+seed)%3~=1 then box(a+2,floorY-h+b,2+j%4,1,window) end
+            end
+        end
+    end
+    local function ridge(b,c,seed)
+        for i=0,229 do
+            local t=abs((i+seed)%68-34)
+            local h=floor(t*.6+4*math.sin(i*.22)+3*math.sin(i*.09))
+            box(i,b-h,1,50-b+h,c)
+        end
+    end
+    box(0,0,230,60,"b")
+    if id==1 then
+        box(0,0,230,60,"2");box(0,9,230,51,"1");box(0,22,230,38,"4")
+        orb(156,25,20,"0")
+        for i=0,7 do box(24+i*29,5+i*7%16,8+i,1,"6") end
+        ridge(37,"c",5);ridge(45,"b",43)
+        box(0,43,230,17,"9")
+        for i=0,13 do box(132+i*31%38,43+i,15-i,1,i%3==0 and "0" or "4") end
+        local function pine(a,b,h,c)
+            box(a-1,b-h,2,h,c)
+            for i=1,3 do
+                local r=floor(h*(i+2)/16)
+                for k=1,r do box(a-k,b-h+floor(h*(i-1)/5)+k,2*k+1,1,c) end
+            end
+        end
+        for i=0,10 do pine(12+7*i,51,14+i*13%25,"b") end
+        for i=0,4 do pine(191+i*7,53,20+i*7%19,"f") end
+        box(0,47,114,13,"f");box(84,42,38,10,"f");box(85,42,37,2,"5")
+        box(190,51,40,9,"f")
+        for i=0,4 do line(101+i*5,45,95+i*5,53,"7") end
+        -- A hiker looking out over a lake.
+        box(99,28,8,14,"f");box(99,22,8,8,"f");box(101,22,6,6,"0")
+        box(104,24,4,3,"f");box(99,28,8,3,"e");box(94,26,6,3,"e")
+        box(87,27,8,2,"e");box(97,32,4,6,"1");box(102,39,2,3,"4")
+        for i=0,2 do
+            local a,b=132+11*i,10+i%2*4
+            line(a,b,a+3,b+2,"b");line(a+3,b+2,a+6,b,"b")
+        end
+    elseif id==2 then
+        box(0,0,230,27,"d");box(0,10,230,23,"a");box(0,17,230,16,"2")
+        orb(91,16,14,"4")
+        for i=0,3 do box(76,14+i*4,30,1,"2") end
+        ridge(40,"c",12);ridge(48,"b",48)
+        box(0,31,230,29,"f")
+        for i=0,28 do
+            local mid=91+floor(i*2.7+.5)
+            local r=7+i*3
+            local c=floor(i/5)%2==0 and "2" or "0"
+            box(mid-r-5,31+i,2*r+10,1,c)
+            box(mid-r,31+i,2*r,1,"7")
+            if i%10<6 then box(mid-1,31+i,3,1,"4") end
+        end
+        for i=0,3 do
+            local a=10+i*18
+            box(a,27,9,10,"2")
+            line(a+2,29,a+6,32,"0");line(a+6,32,a+2,35,"0")
+        end
+        for i=0,8 do line(3+i*8,57-i%4*3,14+i*8,54-i%4*3,"a") end
+        -- Wide rear tyres, roll hoop, spoiler, exhaust.
+        box(120,49,62,7,"f")
+        box(120,39,12,15,"f");box(170,39,12,15,"f")
+        box(136,31,30,14,"e");box(140,32,22,8,"f");box(144,33,12,2,"3")
+        box(124,37,54,4,"f");box(124,37,54,2,"0")
+        box(130,42,42,9,"e");box(135,45,32,6,"f")
+        box(130,43,10,3,"4");box(162,43,10,3,"4")
+        for i=0,3 do box(144+i*4,47,2,3,"8") end
+        box(138,51,5,5,"1");box(159,51,5,5,"1")
+    elseif id==3 then
+        box(0,0,230,60,"d");box(0,0,230,16,"b");stars(36,"8")
+        orb(178,19,17,"3");orb(172,15,14,"d")
+        city(45,"b","9",13)
+        box(0,44,230,16,"f")
+        for i=0,9 do line(i*25,58,i*25+25,46,"d") end
+        line(0,54,229,37,"3");line(0,58,229,41,"9")
+        for i=0,6 do box(10+11*i,25+i*5%16,30+i*3,1,i%2==0 and "3" or "a") end
+        -- Swept dart, twin thrusters and a glass canopy.
+        for i=0,25 do
+            local a=80+floor(i*.9)
+            local w=8+floor((i<17 and i or 25-i)*5.5)
+            box(a,13+i,w,1,i<16 and "0" or "9")
+        end
+        box(89,25,46,5,"d");box(120,23,20,5,"b");box(122,23,14,2,"3")
+        line(102,35,181,30,"f");line(99,40,169,32,"0")
+        box(74,21,16,5,"9");box(83,31,18,6,"9")
+        box(43,22,40,2,"0");box(58,33,32,2,"3")
+    else
+        stars(46,"8")
+        for i=0,44 do
+            local h=5+(i*19+i*i*7)%29
+            box(i*5,53-h,4,h,i%2==0 and "7" or "c")
+            box(i*5,51-h,4,2,i%4==0 and "2" or "a")
+        end
+        box(0,51,230,9,"f");box(0,51,230,2,"5")
+        for i=1,9 do line(i*23,53,i*23-5,59,"9") end
+        for i,a in ipairs({54,147,207}) do
+            local gap=i==2 and 17 or 32
+            box(a-3,0,7,gap-12,"2");box(a-3,gap+12,7,51-gap-12,"2")
+            box(a-1,0,3,gap-12,"c");box(a-1,gap+12,3,51-gap-12,"c")
+            box(a-5,gap-13,11,3,"6");box(a-5,gap+10,11,3,"6")
+            if i>1 then sparkle(p,x+a,y+gap,"4") end
+        end
+        for a=0,115 do
+            local b=14+floor(21*math.sin((115-a)*.029)^2)
+            box(a,b-1,1,3,a<48 and "9" or "3")
+            if a>62 then box(a,b,1,1,"0") end
+        end
+        for i=-10,10 do
+            local w=10-abs(i)
+            box(119-w,14+i,w*2+1,1,i<0 and "0" or "5")
+        end
+        orb(120,14,5,"f");orb(122,13,2,"3")
+        sparkle(p,x+92,y+9,"4");sparkle(p,x+180,y+20,"0")
+    end
+end
+
+local function masthead(p,home)
+    local box=p.rect
+    box(0,0,512,288,"f")
+    for j=0,35 do
+        box((j*97)%506,3+j*13%280,2,1,"7")
+    end
+    -- Cabinet mark and two-tone wordmark
+    box(14,26,30,7,"9");box(16,23,26,6,"3");box(22,14,4,10,"0")
+    p.disc(24,12,6,"2");box(22,9,4,2,"6");box(33,19,6,4,"4")
+    p.text(57,10,"TEKKIT","0",3);p.text(180,10,"ARCADE","3",3)
+    p.text(328,15,home and "SELECT GAME" or "GAME SETUP","8")
+    box(14,39,484,1,"7");box(14,39,94,1,"3")
+    for i=0,4 do box(111+i*6,39,3,1,"9") end
+end
+local function equalizer(p,frame)
+    for i=0,15 do
+        local h=muted and 2 or 3+floor(17*abs(math.sin(i*.5+frame*.39)*math.cos(i*.32-frame*.44)))
+        p.rect(420+i*5,30-h,3,h,muted and "7" or (i<8 and "3" or "a"))
+    end
+end
+local function menuArt(p,home,title,items,game)
+    masthead(p,home)
+    local areas={}
+    if home then
+        for id=1,4 do
+            local x,y=12+(id-1)%2*250,47+floor((id-1)/2)*101
+            p.rect(x,y,238,94,"7");p.rect(x+2,y+2,234,90,"b")
+            landscape(p,id,x+4,y+4)
+            p.rect(x+4,y+4,26,15,"f")
+            p.text(x+11,y+8,"0"..id,accents[id])
+            p.center(x+119,y+72,games[id],"0",2)
+            areas[id]={x,y,238,94,id}
+        end
+        areas[5]={222,250,120,21,5}
+    else
+        local c=accents[game] or "3"
+        local left=14
+        landscape(p,game or 1,left,54)
+        p.rect(left,114,230,2,c)
+        p.text(left,133,"PLAY  /  "..(game and ("0"..game) or "ARCADE"),c)
+        local size=#title<=19 and 2 or 1
+        p.text(left,150,title,"0",size)
+        if game==4 then
+            p.text(left,183,"10 STAGES / FLY THROUGH THE GATES","5")
+            p.text(left,200,"HOLD SPACE UP / RELEASE DOWN","0")
+            p.text(left,216,"P PAUSE    R RETRY    Q MENU","8")
+        else
+            p.text(left,192,"CHOOSE AN OPTION","8")
+            p.text(left,209,"ENTER OR TAP TO CONFIRM","8")
+        end
+        for i=1,#items do
+            areas[i]={258,55+(i-1)*36,240,31,i}
+        end
+    end
+    areas[#items+1]={352,250,84,21,"mute"}
+    areas[#items+2]={444,250,54,21,"back"}
+    p.text(14,257,"W S / A D   MOVE    ENTER PLAY","8")
+    return areas
+end
+local function menuFocus(p,areas,items,home,index,game)
+    for i,b in ipairs(areas) do
+        local active=i==index
+        local x,y,w,h=b[1],b[2],b[3],b[4]
+        local ink=accents[home and i or game] or "3"
+        if home and i<=4 then
+            if active then
+                p.frame(x,y,w,h,ink,2)
+                p.rect(x+2,y+65,w-4,27,ink)
+                p.center(x+119,y+72,items[i],"f",2)
+                p.rect(x+4,y+4,26,15,ink)
+                p.text(x+11,y+8,"0"..i,"f")
+            end
+        else
+            local footer=b[5]=="back" or b[5]=="mute" or (home and i==5)
+            local label=b[5]=="back" and (home and "Q EXIT" or "Q BACK") or
+                b[5]=="mute" and ("M "..audioLabel()) or items[i]
+            p.rect(x,y,w,h,active and ink or "7")
+            if footer then
+                p.center(x+w/2,y+7,label,active and "f" or "0")
+            else
+                local size=#label<=16 and 2 or 1
+                p.rect(x,y,25,h,active and "0" or "b")
+                p.text(x+10,y+12,tostring(i),active and "f" or ink)
+                p.text(x+34,y+floor((h-7*size)/2),label,active and "f" or "0",size)
+            end
+        end
+    end
+end
+
+local thumbnails={}
+local function thumbnail(id,width)
+    local key=id*1000+width
+    if thumbnails[key] then return thumbnails[key] end
+    local source=canvas({w=115,h=20})
+    landscape(source,id,0,0)
+    local pic={}
+    local dest=canvas({w=width,h=3,row=function(y,t,f,b) pic[y]={t,f,b} end})
+    local remap={c="a",d="b",b="f"}
+    for y=0,8 do
+        for x=0,width*2-1 do
+            local c=source.sample(floor((x+.5)*115/width),floor((y+.5)*60/9))
+            dest.rect(x,y,1,1,remap[c] or c)
+        end
+    end
+    dest.show()
+    thumbnails[key]=pic
+    return pic
+end
+
+
+local currentGame
+local function terminalMenu(title,items,selected,footer,status)
+    local home=title=="SELECT GAME"
+    local w,h=term.getSize()
+    local c=colors
+    local shades={c.yellow,c.pink,c.cyan,c.lime}
+    local regions={}
+    term.setBackgroundColor(c.black);term.setTextColor(c.white);term.clear()
+    local function draw(x,y,width,s,fg,bg)
+        if y<1 or y>h or width<1 then return end
+        term.setCursorPos(x,y);term.setTextColor(fg);term.setBackgroundColor(bg)
+        term.write((s..(" "):rep(width)):sub(1,width))
+    end
+    draw(1,1,w,"  TEKKIT / ARCADE",c.black,c.cyan)
+    if w>=35 then
+        local device=menuWall and "WALL 48" or "COMPUTER"
+        draw(w-11,1,12,"  "..device,c.white,c.blue)
+    end
+    draw(2,3,w-2,title,c.white,c.black)
+    local step=min(2,max(1,floor((h-7)/#items)))
+    local start=4+max(0,floor((h-7-step*#items)/2))
+    local grid=home and w>=49 and h>=18 and term.blit
+    for i,name in ipairs(items) do
+        local mark=selected==i
+        local y=start+(i-1)*step
+        local accent=shades[home and i or currentGame] or c.cyan
+        local fg,bg=mark and c.black or c.white, mark and accent or c.gray
+        if grid and i<=4 then
+            local width=floor((w-3)/2)
+            local x=2+(i-1)%2*(width+1)
+            y=4+floor((i-1)/2)*5
+            for n,row in ipairs(thumbnail(i,width)) do
+                term.setCursorPos(x,y+n-1);term.blit(unpack(row))
+            end
+            draw(x,y+3,width,i..(mark and " > " or "   ")..name,fg,bg)
+            regions[i]={x,y,width,4,i}
+        else
+            if grid then y=h-5 end
+            draw(2,y,3," "..i,mark and c.black or accent,mark and c.white or c.blue)
+            draw(5,y,w-5,(mark and "> " or "  ")..name,fg,bg)
+            regions[i]={2,y,w-2,1,i}
+        end
+    end
+    local split=max(15,floor(w*.56))
+    local back=selected==#items+2
+    local audio=selected==#items+1
+    draw(2,h-3,split-2," M "..audioLabel(),audio and c.black or c.white,audio and c.cyan or c.gray)
+    draw(split+1,h-3,w-split-1,home and " Q Exit" or " Q Back",back and c.black or c.white,back and c.cyan or c.gray)
+    regions[#items+1]={2,h-3,split-2,1,"mute"}
+    regions[#items+2]={split+1,h-3,w-split-1,1,"back"}
+    draw(2,h-1,w-1,w>=40 and "W S / A D  Move    Enter / Click  Play" or "WASD  Enter / Click",c.lightGray,c.black)
+    draw(1,h,w,status or footer or "",status and c.orange or c.lightGray,c.black)
+    term.setTextColor(c.white);term.setCursorPos(1,h)
+    return regions
+end
+
+local menuTune={12,-1,16,19,7,-1,14,-1,9,16,-1,21,5,-1,14,16,
+                12,-1,19,16,7,14,-1,19,9,-1,16,14,5,12,-1,-1}
+local menuBeat=0
+local function prompt(title,items,footer,initial)
+    local home=title=="SELECT GAME"
+    local selected=initial or 1
+    local screen,buttons,art,resetPage,problem
+    local frame,column=0,0
+    local function wallConnect()
+        art=nil
+        if isClient() then closeMenuWall();problem="Client B / wall controlled by A";return end
+        if not menuWall then
+            local ok,d=pcall(openDisplay,false)
+            if not ok then problem=tostring(d);return end
+            menuWall=d
+        end
+        problem=nil
+    end
+    local function renderWall(changed)
+        if not art then
+            art=canvas(menuWall)
+            buttons=menuArt(art,home,title,items,currentGame)
+            resetPage=art.snapshot()
+            changed=true
+        end
+        art.reset()
+        if changed then
+            resetPage()
+            menuFocus(art,buttons,items,home,selected,currentGame)
+            art.bake()
+        end
+        equalizer(art,frame)
+        if home then
+            local pulse=frame%8
+            if pulse<3 then sparkle(art,160+2*pulse,98,"0") end
+            art.rect(396,94,10,3,pulse<4 and "4" or "1")
+            art.rect(428,94,10,3,pulse<4 and "4" or "1")
+            art.rect(29+(frame*13)%49,175,17,1,"3")
+            if pulse<4 then sparkle(art,413,169,"0") end
+        end
+        local b=buttons[selected]
+        local x,y,w=b[1],b[2],b[3]
+        local trail=(frame*5)%(w-14)
+        art.rect(x+trail,y,14,2,"0")
+        art.show()
+    end
+    local function render(changed)
+        if menuWall then
+            local ok,err=pcall(renderWall,changed)
+            if not ok then
+                closeMenuWall();art=nil
+                problem="Wall offline / "..tostring(err)
+                changed=true
+            end
+        end
+        if changed then screen=terminalMenu(title,items,selected,footer,problem) end
+    end
+    refreshSpeakers()
+    wallConnect()
+    render(true)
+    local timer=os.startTimer(.15)
+    local shortcuts={keys.one,keys.two,keys.three,keys.four,keys.five}
+    while true do
+        local e,a,x,y=os.pullEvent()
+        local action,redraw
+        local prev=selected
+        if e=="timer" and a==timer then
+            frame=frame+1
+            if frame%2==1 then
+                tone(menuTune[menuBeat%#menuTune+1],menuBeat%4==0 and "bass" or "harp",.22)
+                menuBeat=menuBeat+1
+            end
+            render(false)
+            timer=os.startTimer(.15)
+        elseif e=="key" and (not x or a==keys.w or a==keys.s or a==keys.up or a==keys.down) then
+            if a==keys.q or a==keys.escape or a==keys.backspace then action="back"
+            elseif a==keys.m then action="mute"
+            elseif a==keys.enter or a==keys.space or a==keys.numPadEnter then action=screen[selected][5]
+            elseif a==keys.w or a==keys.up or a==keys.s or a==keys.down then
+                local down=a==keys.s or a==keys.down
+                local grid=home and (menuWall or screen[1][4]>1)
+                if grid and selected<=4 then
+                    column=(selected-1)%2
+                    if down then selected=selected<=2 and selected+2 or 5
+                    else selected=selected>2 and selected-2 or 7 end
+                elseif grid and selected==5 and not down then selected=3+column
+                elseif grid and selected==7 and down then selected=1+column
+                else selected=selected+(down and 1 or -1) end
+            elseif a==keys.a or a==keys.left or a==keys.d or a==keys.right then
+                local delta=(a==keys.a or a==keys.left) and -1 or 1
+                if home and selected<=4 then
+                    selected=selected+(selected%2==1 and 1 or -1)
+                elseif selected>#items then
+                    selected=selected==#items+1 and #items+2 or #items+1
+                else selected=selected+delta end
+            else
+                for i,key in ipairs(shortcuts) do if key==a and items[i] then action=i end end
+            end
+        elseif e=="mouse_scroll" then selected=selected+a
+        elseif e=="mouse_click" and a==1 then action=hit(screen,x,y)
+        elseif e=="monitor_touch" and menuWall then action=hit(buttons,wallPoint(menuWall,a,x,y))
+        elseif e=="term_resize" then redraw=true
+        elseif e=="peripheral" or e=="peripheral_detach" then
+            refreshSpeakers()
+            if e=="peripheral_detach" and menuWall then
+                for _,q in ipairs(menuWall.targets) do
+                    if q.name==a then closeMenuWall();break end
+                end
+            end
+            if not menuWall then wallConnect() end
+            redraw=true
+        end
+        selected=(selected-1)%(#items+2)+1
+        if action=="mute" then toggleAudio();redraw=true
+        elseif action then
+            os.cancelTimer(timer)
+            if action=="back" then tone(6,"bass");return nil end
+            tone(19);return action
+        end
+        if selected~=prev then tone(10+(selected*2)%12);redraw=true end
+        if redraw then render(true) end
+    end
+end
+
+
+-- Pulsebound. Each digit specifies the height of a gate, from 1 (high)
+-- to 9 (low). Gates cross the pilot on exact beats of the score.
+-- name, ticks/beat, beats/gate, horizontal speed, opening, colors, melody, gates
+local stages={
+    {"First Light",10,4,5,116,"d","b","3",{12,16,19,16,9,14,16,19},
+     "53467534653"},
+    {"Rose Transit",10,4,5.5,110,"c","b","2",{9,12,16,19,12,16,21,19},
+     "5367357447635"},
+    {"Sunken Radio",9,4,6,104,"9","b","5",{7,10,14,17,14,10,17,19},
+     "536727435873654"},
+    {"Solar Steps",9,4,6.5,98,"c","7","4",{5,9,12,16,17,16,12,9},
+     "5286247364827356"},
+    {"Blue Static",8,4,7,92,"d","b","3",{10,14,17,22,17,14,12,17},
+     "537286352784625837"},
+    {"Prism Rain",8,4,7.5,86,"a","b","6",{7,12,15,19,22,19,15,12},
+     "57428367283518276354"},
+    {"Night Signal",8,3,8,80,"9","7","4",{8,11,15,20,18,15,11,15},
+     "528372846273581738269435"},
+    {"Red Shift",8,3,8.5,74,"c","b","1",{9,12,16,21,19,16,14,12},
+     "57283628175483627492638165"},
+    {"Ion Garden",7,3,9,68,"d","7","5",{12,15,19,22,24,19,17,15},
+     "53682746182735294738615283745"},
+    {"Afterglow",7,3,9.5,62,"a","b","4",{12,16,19,24,21,19,16,14},
+     "528374819263827354918372617482935"}
+}
+local ceiling,rail,pilotX=51,223,96
+local function course(level)
+    local s=stages[level]
+    local m={name=s[1],beat=s[2],interval=s[3]*s[2],speed=s[4],gap=s[5],
+        sky=s[6],shade=s[7],light=s[8],melody=s[9],gates={}}
+    for b=1,#s[10] do
+        local tick=6*m.beat+(b-1)*m.interval
+        local height=137+(tonumber(s[10]:sub(b,b))-5)*10
+        local swing=level>=8 and b%2==0 and 2*(level-6) or 0
+        local inset=9+swing+m.gap/2
+        height=max(ceiling+inset,min(rail-inset,height))
+        m.gates[b]={time=tick,x=tick*m.speed,center=height,swing=swing}
+        m.length=tick+3*m.beat
+    end
+    return m
+end
+local function gateY(g,tick)
+    return g.center+floor(.5+g.swing*math.sin((tick-g.time)*.14))
+end
+local function startStage(r,level)
+    r.level,r.map=level,course(level)
+    r.tick,r.y,r.velocity=0,137,0
+    r.phase,r.wait,r.paused="ready",30,false
+    r.next,r.sync,r.flash=1,0,0
+    r.trail={r.y}
+end
+local function newRun()
+    local r={misses=0}
+    startStage(r,1)
+    return r
+end
+local function inputRun(r,action)
+    if action=="rise" or action=="sink" then r.held=action=="rise";return end
+    if action=="mute" then toggleAudio();return end
+    if r.phase=="win" then
+        if action=="accept" or action=="retry" then r.misses=0;startStage(r,1) end
+    elseif action=="retry" then startStage(r,r.level)
+    elseif action=="pause" then r.paused=not r.paused;tone(r.paused and 8 or 15)
+    elseif action=="accept" then
+        if r.paused then r.paused=false
+        elseif r.phase=="crash" then startStage(r,r.level) end
+    end
+end
+local function tickRun(r)
+    if r.paused or r.phase=="win" then return end
+    if r.phase~="run" then
+        r.wait=r.wait-1
+        if r.wait>0 then
+            if r.phase=="clear" and r.wait%5==1 then tone(22-floor(r.wait/5)*2) end
+            return
+        end
+        if r.phase=="crash" then startStage(r,r.level);return end
+        if r.phase=="clear" then
+            if r.level==#stages then r.phase="win";tone(24)
+            else startStage(r,r.level+1) end
+            return
+        end
+        r.phase="run"
+    end
+    local m=r.map
+    local beat=floor(r.tick/m.beat)
+    if r.tick%m.beat==0 then tone(m.melody[beat%8+1],beat%4==0 and "bass" or "harp",.3) end
+    r.tick=r.tick+1
+    r.flash=max(0,r.flash-1)
+    -- Approach either vertical speed smoothly. The two rails are safe.
+    r.velocity=.55*r.velocity+(r.held and -2.7 or 2.7)
+    r.y=r.y+r.velocity
+    if r.y<ceiling+10 or r.y>rail-10 then
+        r.y=max(ceiling+10,min(rail-10,r.y));r.velocity=0
+    end
+    local trail=r.trail
+    trail[#trail+1]=r.y
+    if #trail>math.ceil(pilotX/m.speed)+2 then table.remove(trail,1) end
+    local gate=m.gates[r.next]
+    if gate then
+        local distance=gate.x-r.tick*m.speed
+        local offset=abs(r.y-gateY(gate,r.tick))
+        if abs(distance)<=16 and offset>m.gap/2-7 then
+            r.phase,r.wait="crash",15;r.misses=r.misses+1
+            tone(2,"bass",.8)
+        elseif r.tick==gate.time and offset<=11 then
+            r.sync=r.sync+1;r.flash=6;tone(23,"harp",.45)
+        elseif distance< -16 then r.next=r.next+1 end
+    end
+    if r.tick>=m.length then r.phase,r.wait="clear",22;tone(16) end
+end
+
+
+local function horizon(p,r)
+    local box,line=p.rect,p.line
+    local m,lv=r.map,r.level
+    box(0,0,512,288,"f")
+    box(0,44,512,152,"b")
+    box(0,102,512,85,m.shade)
+    box(0,123,512,63,m.sky)
+    box(0,153,512,34,m.light)
+    for i=1,84 do
+        local x,y=(i*173+lv*64)%510,50+(i*37+i*i)%65
+        if i%11==0 then sparkle(p,x,y,"0") else box(x,y,1+i%2,1,i%3==0 and "8" or "d") end
+    end
+    local sun=lv%2==1 and 354 or 170
+    p.disc(sun,108,52,m.sky);p.disc(sun,108,46,m.light)
+    p.disc(sun,108,39,"0")
+    for j=0,6 do
+        local a=math.floor(math.sqrt(39^2-(j*6)^2))
+        box(sun-a,108+j*6,2*a+1,j+1,m.light)
+    end
+    if lv%3==0 then p.disc(sun-13,96,31,m.sky) end
+    for i=-1,1 do
+        line(sun-83,128+i,sun+82,88+i,i==0 and "0" or m.light)
+    end
+    for j=1,9 do
+        local x,y=(j*77+lv*49)%478,68+j*23%64
+        line(x,y,x+19,y-8,"8")
+        box(x+19,y-9,3,2,"0")
+    end
+    for layer=1,2 do
+        local base=layer==1 and 175 or 193
+        local fill=layer==1 and m.shade or "f"
+        local edge=layer==1 and m.sky or "7"
+        if lv%2==0 or layer==2 then
+            for i=0,42 do
+                local x=i*12
+                local h=12+((i*37+i*i*lv+lv*5)%41)
+                local y=base-h
+                box(x,y,12,h,fill);box(x,y,2,h,edge)
+                if i%4==0 then box(x+5,y-7,1,7,fill);box(x+5,y-8,1,1,"2") end
+                for j=y+4,base-3,5 do
+                    if (i+j)%3~=0 then box(x+4,j,4,1,(i+j)%7==0 and m.light or edge) end
+                end
+            end
+        else
+            for x=0,511 do
+                local h=12+floor(abs((x+lv*21)%119-60)*.78+math.sin(x*.17)*5+3*math.sin(x*.4))
+                box(x,base-h,1,h,fill);box(x,base-h,1,3,m.sky)
+            end
+        end
+    end
+    box(0,180,512,26,"f")
+    for x=0,510,8 do box(x,179-(x*17%9),6,1,"7") end
+    box(0,ceiling-4,512,4,m.light)
+    box(0,rail,512,4,m.light);box(0,rail+4,512,4,m.sky)
+    box(0,231,512,24,m.shade)
+    for i=0,30 do
+        local x=i*18
+        line(x,231,x+floor((x-256)*.17),253,m.sky)
+    end
+    for _,y in ipairs({234,239,247}) do box(0,y,512,1,m.sky) end
+    box(0,252,512,5,"f")
+    -- Header, stage sequence and level progress.
+    p.text(12,9,("LV %02d"):format(lv),m.light,2)
+    p.text(92,9,m.name,"0",2)
+    for i=1,#stages do
+        box(352+(i-1)*15,10,11,12,i<lv and "5" or i==lv and m.light or "7")
+    end
+    box(12,32,488,4,"7")
+    box(0,257,512,1,"7")
+    p.text(12,269,"SPACE UP / RELEASE DOWN","0")
+    p.text(173,269,"P PAUSE","8");p.text(261,269,"R RETRY","8")
+    p.text(433,269,"Q  MENU","8")
+end
+local function runSurface(display,large,r)
+    local p=canvas(display)
+    local box=p.rect
+    local W,H=p.w,p.h
+    local function X(a) return floor(a*W/512+.5) end
+    local function Y(a) return floor(a*H/288+.5) end
+    local m=r.map
+    local top,bottom=Y(ceiling),Y(rail)
+    if large then horizon(p,r)
+    else
+        box(0,0,W,H,"f");box(0,top,W,bottom-top,"b")
+        p.disc(floor(.7*W),floor(.32*H),max(3,Y(34)),m.light)
+        for i=1,20 do
+            local x=i*79%W
+            box(x,top+i*19%max(2,Y(60)),1,1,"8")
+            local h=Y(20+i*17%38)
+            box(x,bottom-h,4,h,"7");box(x+1,bottom-h+1,1,1,m.sky)
+        end
+        box(0,bottom,W,H-bottom-3,m.shade)
+        box(0,top-1,W,1,m.light);box(0,bottom,W,1,m.light)
+    end
+    p.bake()
+    local function gate(g,dx)
+        local x=X(pilotX+dx)
+        local goal=gateY(g,r.tick)
+        local y1,y2=Y(goal-m.gap/2),Y(goal+m.gap/2)
+        if large then
+            local function column(y,h,cap,dir)
+                if h<=0 then return end
+                -- Twin light pipes in a dark casing, capped with warning lights.
+                box(x-8,y,17,h,"f")
+                box(x-6,y,13,h,"c")
+                box(x-6,y,2,h,"2");box(x+5,y,2,h,"2")
+                for t=6,h-9,11 do box(x-2,y+t,5,3,"a") end
+                local base=dir==1 and cap-9 or cap
+                box(x-11,base,23,9,"2")
+                box(x-8,base+2,17,5,"f")
+                box(x-5,base+3,11,3,g.swing>0 and "4" or "6")
+                box(x-10,dir==1 and cap-2 or cap,21,2,"0")
+            end
+            column(top,y1-top,y1,1);column(y2,bottom-y2,y2,-1)
+        else
+            box(x-1,top,3,y1-top,"2");box(x-1,y2,3,bottom-y2,"2")
+            box(x-2,y1-1,5,1,"6");box(x-2,y2,5,1,"6")
+        end
+        if dx>0 then
+            local gy=Y(goal)
+            if large then
+                local size=5+floor(1.7*math.sin(r.tick*.35))
+                for i=-size,size do
+                    local a=size-abs(i)
+                    box(x-a,gy+i,2*a+1,1,i<0 and "0" or "4")
+                end
+                box(x-1,gy-1,3,3,"1")
+            else box(x,gy,1,1,"4") end
+        end
+    end
+    -- The ribbon is built from recorded positions, including any simulation
+    -- steps between rendered frames. It follows turns and fades off the left.
+    local function ribbon()
+        local trail=r.trail
+        for i=2,#trail do
+            local distance=(#trail-i)*m.speed
+            local a=X(pilotX-distance-m.speed)
+            local b=X(pilotX-distance)
+            local prev,cur=Y(trail[i-1]),Y(trail[i])
+            local ink=distance>69 and m.sky or m.light
+            for x=a,b do
+                local y=floor(prev+(cur-prev)*(x-a)/max(1,b-a)+.5)
+                if large then
+                    local rad=distance>60 and 1 or 2
+                    box(x,y-rad-1,1,rad*2+3,m.shade)
+                    box(x,y-rad,1,rad*2+1,ink)
+                    if distance<40 then box(x,y,1,1,"0") end
+                else box(x,y,1,1,ink) end
+            end
+        end
+    end
+    local function comet()
+        local x,y=X(pilotX),Y(r.y)
+        if r.phase=="crash" then
+            for i=1,12 do
+                local t=18-r.wait
+                box(x+X(t*2*math.cos(i*2.4)),y+Y(t*2*math.sin(i*2.4)),max(1,X(4)),max(1,Y(4)),i%2==0 and "1" or "0")
+            end
+            return
+        end
+        local radius=max(2,Y(10))
+        for i=-radius,radius do
+            local w=floor((radius-abs(i))*1.12)
+            box(x-w,y+i,2*w+1,1,i<=0 and "0" or m.light)
+        end
+        if large then
+            p.disc(x+1,y,5,"f");p.disc(x+3,y+floor(r.velocity*.4),2,m.light)
+            if r.flash>0 then
+                sparkle(p,x+18,y-19+r.flash,"4");sparkle(p,x-19,y-14,"0")
+            end
+        else box(x,y,1,1,"f") end
+    end
+    local slot=floor(display.w/4)
+    local function btn(s) return (s..(" "):rep(slot)):sub(1,slot) end
+    local function strip(y,s,ink,bg)
+        local w=display.w
+        local text=(s..(" "):rep(w)):sub(1,w)
+        display.row(y,text,ink:rep(w),bg:rep(w))
+    end
+    local labels={ready="GET READY",crash="TRY AGAIN",paused="PAUSED",clear="STAGE CLEAR",win="ALL 10 CLEAR"}
+    local function paint()
+        p.reset()
+        local progress=r.tick/m.length
+        local phase=r.paused and "paused" or r.phase
+        local label=labels[phase]
+        local sub=phase=="win" and ("RETRIES "..r.misses.."   /   ENTER REPLAY") or
+            phase=="paused" and "P OR TAP TO RESUME" or phase=="ready" and "HOLD SPACE UP / RELEASE DOWN" or
+            phase=="clear" and ("STARS "..r.sync.." / "..#m.gates) or "RESTARTING STAGE"
+        if large then
+            box(12,32,floor(488*progress),4,m.light)
+            p.text(267,12,("STARS %02d/%02d"):format(r.sync,#m.gates),"4")
+            p.text(345,269,muted and "M MUTED" or "M SOUND",muted and "8" or m.light)
+            local pulse=r.tick%m.beat<2 and "0" or m.light
+            box(0,rail,512,1,pulse);box(0,ceiling-1,512,1,pulse)
+        end
+        ribbon()
+        for i=max(1,r.next-1),#m.gates do
+            local g=m.gates[i]
+            local dx=g.x-r.tick*m.speed
+            if dx>512-pilotX+12 then break end
+            if dx>= -pilotX-12 then gate(g,dx) end
+        end
+        comet()
+        if large and label then
+            box(104,101,304,58,"f");p.frame(104,101,304,58,m.light,2)
+            p.center(256,111,label,"0",3)
+            p.center(256,141,sub,m.light)
+        end
+        p.show()
+        if not large then
+            strip(1,(" %02d/10  %s  %d%%"):format(r.level,m.name:upper(),floor(100*progress)),"f",m.light)
+            local hint=" Hold Space UP / Let go DOWN"
+            if display.w>=42 then hint=hint.."    Stars "..r.sync.."/"..#m.gates end
+            strip(2,label and (" "..label.." / "..sub) or hint,"0","f")
+            local footer
+            if display.w>=36 then
+                footer=btn(" P Pause")..btn(" R Retry")..btn(muted and " M Muted" or " M Sound")..btn(" Q Menu")
+            else footer=btn(" P")..btn(" R")..btn(" M")..btn(" Q") end
+            strip(display.h,footer,"0","7")
+        end
+    end
+    return paint
+end
+
+
+local function pulseLoop(screen,wall)
+    local r=newRun()
+    local small,big,lastMap
+    local function draw()
+        if r.map~=lastMap then
+            small=runSurface(screen,false,r)
+            if wall then big=runSurface(wall,true,r) end
+            lastMap=r.map
+        end
+        small()
+        if big then big() end
+    end
+    local function now()
+        return os.epoch and os.epoch("utc") or os.clock()*1000
+    end
+    local function action(e,a,x,y)
+        if e=="key_up" and a==keys.space then return "sink" end
+        if e=="key" then
+            if a==keys.q or a==keys.escape or a==keys.backspace then return "back" end
+            if a==keys.r then return "retry" end
+            if a==keys.p then return "pause" end
+            if a==keys.m then return "mute" end
+            if a==keys.space then return "rise" end
+            if a==keys.enter then return "accept" end
+        elseif e=="mouse_click" and a==1 then
+            if y==screen.h then
+                return ({"pause","retry","mute","back"})[min(4,1+floor((x-1)/floor(screen.w/4)))]
+            end
+            return "accept"
+        elseif e=="monitor_touch" then
+            local u,v=wallPoint(wall,a,x,y)
+            if not u then return end
+            if v>=258 then
+                if u>=416 then return "back" end
+                if u>=330 then return "mute" end
+                if u>=245 then return "retry" end
+                if u>=157 then return "pause" end
+            end
+            return "accept"
+        end
+    end
+    draw()
+    local timer=os.startTimer(.05)
+    local anchor=now()
+    while true do
+        local e,a,x,y=os.pullEvent()
+        if e=="timer" and a==timer then
+            local stamp=now()
+            local count=min(3,max(1,floor((stamp-anchor)/50)))
+            anchor=max(anchor+count*50,stamp-45)
+            timer=os.startTimer(.05)
+            if not r.paused and r.phase~="win" then
+                local phase=r.phase
+                for i=1,count do tickRun(r) end
+                if phase=="run" or phase=="crash" or phase~=r.phase then draw() end
+            end
+        elseif e=="peripheral" or e=="peripheral_detach" then
+            refreshSpeakers()
+            if wall and e=="peripheral_detach" then
+                for _,q in ipairs(wall.targets) do
+                    if q.name==a then
+                        if wall==menuWall then closeMenuWall() else wall.restore() end
+                        wall=nil;big=nil;break
+                    end
+                end
+            end
+        elseif e=="term_resize" then
+            os.cancelTimer(timer);return
+        else
+            local command=action(e,a,x,y)
+            if command=="back" then os.cancelTimer(timer);return end
+            if command and not (e=="key" and x==true and command~="rise") then
+                inputRun(r,command)
+                if command~="rise" and command~="sink" then draw() end
+            end
+        end
+    end
+end
+local function playPulse(mode)
+    refreshSpeakers()
+    local screen,wall
+    local ok,err=pcall(function()
+        screen=openDisplay(true)
+        if mode~="terminal" and not isClient() then
+            wall=menuWall
+            if not wall then
+                local connected,d=pcall(openDisplay,false)
+                if connected then wall=d end
+            end
+        end
+        pulseLoop(screen,wall)
+    end)
+    if screen then screen.restore() end
+    if wall and wall~=menuWall then wall.restore() end
+    if menuWall and wall then menuWall.last={} end
+    if not ok then error(err,0) end
+end
 
 local function launch(game,...)
     if game=="skyline" then return playSkyline(...) end
     if game=="kart" then return playKart(...) end
     if game=="zero" then return playZero(...) end
+    if game=="pulse" then return playPulse(...) end
     error("Unknown game.",0)
 end
-if original[1]=="skyline" or original[1]=="kart" or original[1]=="zero" then
+if original[1]=="skyline" or original[1]=="kart" or original[1]=="zero" or original[1]=="pulse" then
     launch(original[1],(table.unpack or unpack)(original,2));return
 elseif original[1]=="sound" then
     playSkyline((table.unpack or unpack)(original));return
 end
 
-local function prompt(title,items,footer)
-    local selected=1
-    while true do
-        term.setBackgroundColor(colors.black);term.setTextColor(colors.white)
-        term.clear()
-        local w,h=term.getSize()
-        local function line(y,str,fg,bg)
-            if y>h then return end
-            term.setCursorPos(1,y);term.setTextColor(fg or colors.white)
-            term.setBackgroundColor(bg or colors.black)
-            str=str:sub(1,w)
-            term.write(str..(" "):rep(w-#str))
-        end
-        line(1,"  TEKKIT / ARCADE",colors.cyan,colors.gray)
-        line(3,"  "..title,colors.orange)
-        for i,k in ipairs(items) do
-            local mark=i==selected
-            line(4+i*2,(mark and " > " or "   ")..i.."  "..k,
-                mark and colors.black or colors.white,mark and colors.cyan or colors.black)
-        end
-        line(h-1,"  Arrows / Enter   |   Q Back",colors.lightGray)
-        line(h,footer or "",colors.lightGray)
-        term.setBackgroundColor(colors.black);term.setTextColor(colors.white)
-        showMenuWall(title,items,selected,footer)
-        local e,a,_,y=os.pullEvent()
-        if e=="key" then
-            if a==keys.q or a==keys.escape or a==keys.backspace then return nil end
-            if a==keys.up or a==keys.w then selected=(selected-2)%#items+1
-            elseif a==keys.down or a==keys.s then selected=selected%#items+1
-            elseif a==keys.enter or a==keys.space then return selected
-            elseif a==keys.one then return 1
-            elseif a==keys.two and #items>=2 then return 2
-            elseif a==keys.three and #items>=3 then return 3
-            elseif a==keys.four and #items>=4 then return 4
-            elseif a==keys.five and #items>=5 then return 5 end
-        elseif e=="mouse_click" and a==1 and y and y>=6 and (y-6)%2==0 then
-            local i=(y-6)/2+1
-            if i>=1 and i<=#items then return i end
-        end
-    end
-end
 local function peerIds()
     return settings.get("tekkit_arcade.host_id") or HOST_ID,settings.get("tekkit_arcade.join_id") or JOIN_ID
 end
@@ -5025,13 +6006,20 @@ local function chooseCourse()
 end
 local function note(message)
     term.setBackgroundColor(colors.black);term.setTextColor(colors.white);term.clear();term.setCursorPos(1,1)
-    print(message);print();print("Press a key to return to the menu.")
-    os.pullEvent("key")
+    print(message);print();print("Press a key or click to return to the menu.")
+    while true do
+        local e,a=os.pullEvent()
+        if e=="key" or (e=="mouse_click" and a==1) then return end
+    end
 end
 local function safe(game,...)
-    closeMenuWall()
+    if game~="pulse" or (...)=="terminal" then closeMenuWall() end
     local ok,err=pcall(launch,game,...)
-    if not ok and not tostring(err):find("Terminated",1,true) then note(tostring(err)) end
+    if not ok then
+        closeMenuWall()
+        if tostring(err):find("Terminated",1,true) then error(err,0) end
+        note(tostring(err))
+    end
 end
 local zeroTracks={{"Metro Dawn","Crystal Valley","Solar Desert","Neon Bay","Sky Bridge"},
  {"Metro Storm","Glacier Ring","Iron Harbor","Red Rift","Orbital Gate"},
@@ -5051,45 +6039,59 @@ local function zeroSetup()
     if not diff then return end
     return (league-1)*5+route,machine,diff,kind==2 and league or kind==3 and -1 or 0
 end
-while true do
-    local h,j=peerIds()
-    local pick=prompt("SELECT GAME",{"Skyline Expedition","Neonpass Kart","Hyper Zero / F-Zero Style","Test speakers"},
-        "ID "..os.getComputerID().."   /   Host "..h.."   Client "..j)
-    if not pick then closeMenuWall();term.clear();term.setCursorPos(1,1);return end
-    if pick==4 then
-        closeMenuWall();term.clear();term.setCursorPos(1,1)
-        local ok,err=pcall(playSkyline,"sound","test")
-        if ok then note("Speaker test complete.")
-        elseif not tostring(err):find("Terminated",1,true) then note(tostring(err)) end
-    else
-        local game=({"skyline","kart","zero"})[pick]
-        local title=({"SKYLINE EXPEDITION","NEONPASS KART","HYPER ZERO"})[pick]
-        local mode=prompt(title,{"Solo","2 Players","Computer screen only"},"Solo on A uses the saved 48-monitor wall.")
-        if mode==1 or mode==3 then
-            local m=mode==1 and "solo" or "terminal"
-            if game=="zero" then
-                local route,car,diff,cup=zeroSetup()
-                if route then safe(game,m,route,car,diff,cup) end
-            else
-                local route=game=="kart" and chooseCourse() or (game~="kart" and 1)
-                if route then safe(game,m,tostring(route)) end
-            end
-        elseif mode==2 then
-            local role,id=getRole(title)
-            if role then
+local function arcade()
+    local focus=1
+    while true do
+        currentGame=nil
+        local h,j=peerIds()
+        local pick=prompt("SELECT GAME",{games[1],games[2],games[3],games[4],"Test speakers"},
+            "ID "..os.getComputerID().."   /   Host "..h.."   Client "..j,focus)
+        if not pick then return end
+        focus,currentGame=pick,pick
+        if pick==4 then
+            local mode=prompt("PULSEBOUND",menuWall and {"Play on wall","Computer only"} or {"Play on computer"},
+                "Ten stages / Auto advance / Retry this stage")
+            if mode then safe("pulse",mode==1 and menuWall and "solo" or "terminal") end
+        elseif pick==5 then
+            closeMenuWall();term.clear();term.setCursorPos(1,1)
+            local ok,err=pcall(playSkyline,"sound","test")
+            if ok then note("Speaker test complete.")
+            elseif not tostring(err):find("Terminated",1,true) then note(tostring(err)) end
+        else
+            local game=({"skyline","kart","zero"})[pick]
+            local title=({"SKYLINE EXPEDITION","NEONPASS KART","HYPER ZERO"})[pick]
+            local mode=prompt(title,{"Solo","2 Players","Computer screen only"},"Solo on A uses the saved 48-monitor wall.")
+            if mode==1 or mode==3 then
+                local m=mode==1 and "solo" or "terminal"
                 if game=="zero" then
-                    if role=="host" then
-                        local route,car,diff,cup=zeroSetup()
-                        if route then safe(game,role,id,route,car,diff,cup) end
-                    else
-                        local car=chooseMachine()
-                        if car then safe(game,role,id,car) end
-                    end
-                elseif game=="kart" and role=="host" then
-                    local route=chooseCourse()
-                    if route then safe(game,role,tostring(id),tostring(route)) end
-                else safe(game,role,tostring(id)) end
+                    local route,car,diff,cup=zeroSetup()
+                    if route then safe(game,m,route,car,diff,cup) end
+                else
+                    local route=game=="kart" and chooseCourse() or (game~="kart" and 1)
+                    if route then safe(game,m,tostring(route)) end
+                end
+            elseif mode==2 then
+                local role,id=getRole(title)
+                if role then
+                    if game=="zero" then
+                        if role=="host" then
+                            local route,car,diff,cup=zeroSetup()
+                            if route then safe(game,role,id,route,car,diff,cup) end
+                        else
+                            local car=chooseMachine()
+                            if car then safe(game,role,id,car) end
+                        end
+                    elseif game=="kart" and role=="host" then
+                        local route=chooseCourse()
+                        if route then safe(game,role,tostring(id),tostring(route)) end
+                    else safe(game,role,tostring(id)) end
+                end
             end
         end
     end
 end
+local ok,err=pcall(arcade)
+closeMenuWall()
+term.setBackgroundColor(colors.black);term.setTextColor(colors.white)
+term.clear();term.setCursorPos(1,1)
+if not ok and not tostring(err):find("Terminated",1,true) then error(err,0) end
